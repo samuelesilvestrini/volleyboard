@@ -11,7 +11,7 @@ export const metadata: Metadata = {
   applicationName: "VolleyBoard",
   appleWebApp: {
     capable: true,
-    statusBarStyle: "default",
+    statusBarStyle: "black-translucent",
     title: "VolleyBoard",
   },
   icons: {
@@ -27,10 +27,7 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#1D4ED8" },
-    { media: "(prefers-color-scheme: dark)", color: "#090D16" },
-  ],
+  themeColor: "#090d16",
 };
 
 export default function RootLayout({
@@ -39,8 +36,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="it" suppressHydrationWarning>
-      <body className="min-h-screen bg-slate-100 text-slate-900 antialiased transition-colors dark:bg-slate-950 dark:text-slate-100">
+    <html lang="it" className="dark" suppressHydrationWarning>
+      <body className="min-h-screen bg-[#090d16] text-[#f9fafb] antialiased selection:bg-[#3b82f6]/30 selection:text-white">
         <ThemeProvider>
           <PwaRegister />
           <AppShell>{children}</AppShell>

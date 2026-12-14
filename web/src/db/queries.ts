@@ -16,6 +16,7 @@ import type {
   SearchResultDto,
   StandingDto,
   TeamDetailDto,
+  TeamDirectoryItemDto,
   VenueDto,
 } from "@/lib/types";
 
@@ -269,6 +270,28 @@ function formatDbTimestamp(date: Date, dialect: DbDialect): Date | string {
   return date.toISOString().replace("T", " ").replace("Z", "000");
 }
 
+function getWeekRangeRome(weekOffset: number): { startKey: string; endKey: string } {
+  const now = new Date();
+  const weekdayStr = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Europe/Rome",
+    weekday: "short",
+  }).format(now);
+  const map: Record<string, number> = {
+    Mon: 0,
+    Tue: 1,
+    Wed: 2,
+    Thu: 3,
+    Fri: 4,
+    Sat: 5,
+    Sun: 6,
+  };
+  const dowFromMon = map[weekdayStr] ?? 0;
+  const todayKey = romeDateKey(now);
+  const mondayKey = addDaysYmd(todayKey, -dowFromMon + weekOffset * 7);
+  const sundayKey = addDaysYmd(mondayKey, 6);
+  return { startKey: mondayKey, endKey: sundayKey };
+}
+
 function getNextWeekendRange(): { startKey: string; endKey: string } {
   const now = new Date();
   const weekdayStr = new Intl.DateTimeFormat("en-US", {
@@ -409,10 +432,16 @@ export async function getMatchFilterOptions(): Promise<MatchFilterOptionsDto> {
 
 export interface MatchQueryFilters {
   org?: string;
+  orgs?: string[];
   category?: string;
+  categories?: string[];
   gender?: string;
   territory?: string;
+  territories?: string[];
   status?: string;
+  period?: string;
+  dateFrom?: string;
+  dateTo?: string;
   groupIds?: number[];
   teamIds?: number[];
   q?: string;
@@ -431,17 +460,114 @@ export async function listMatches(
     return `$${params.length}`;
   };
 
-  if (filters.org) {
-    clauses.push(`UPPER(o.code) = UPPER(${pushParam(filters.org)})`);
+  const orgList = Array.from(
+    new Set(
+      [
+        ...(filters.orgs ?? []),
+        ...(filters.org ? [filters.org] : []),
+      ]
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+    )
+  );
+  if (orgList.length === 1) {
+    clauses.push(`UPPER(o.code) = ${pushParam(orgList[0])}`);
+  } else if (orgList.length > 1) {
+    const placeholders = orgList.map((code) => pushParam(code)).join(", ");
+    clauses.push(`UPPER(o.code) IN (${placeholders})`);
   }
-  if (filters.category) {
-    clauses.push(`LOWER(c.category) = LOWER(${pushParam(filters.category)})`);
+
+  const categoryList = Array.from(
+    new Set(
+      [
+        ...(filters.categories ?? []),
+        ...(filters.category ? [filters.category] : []),
+      ]
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+  if (categoryList.length > 0) {
+    const catParts: string[] = [];
+    for (const cat of categoryList) {
+      const lower = cat.toLowerCase();
+      if (lower === "__giovanili__") {
+        catParts.push(
+          `(LOWER(c.category) LIKE '%under%' OR LOWER(c.category) LIKE '%u1%' OR LOWER(c.category) LIKE '%u2%' OR LOWER(c.category) LIKE '%giovan%' OR LOWER(c.category) LIKE '%ragazz%' OR LOWER(c.category) LIKE '%alliev%' OR LOWER(c.category) LIKE '%juniores%' OR LOWER(c.category) LIKE '%16 %' OR LOWER(c.category) LIKE '%18 %' OR LOWER(c.category) LIKE '%21 %')`
+        );
+      } else if (lower === "__serie_b__") {
+        catParts.push(`LOWER(c.category) LIKE 'serie b%'`);
+      } else if (lower === "__divisioni__") {
+        catParts.push(`LOWER(c.category) LIKE '%divisione%'`);
+      } else if (lower === "__open__") {
+        catParts.push(
+          `(LOWER(c.category) LIKE '%open%' AND LOWER(c.category) NOT LIKE '%misto%')`
+        );
+      } else if (lower === "__misto__") {
+        catParts.push(`LOWER(c.category) LIKE '%mist%'`);
+      } else {
+        catParts.push(`LOWER(c.category) = LOWER(${pushParam(cat)})`);
+      }
+    }
+    clauses.push(`(${catParts.join(" OR ")})`);
   }
+
   if (filters.gender) {
     clauses.push(`UPPER(c.gender) = UPPER(${pushParam(filters.gender)})`);
   }
-  if (filters.territory) {
-    clauses.push(`LOWER(o.territory) = LOWER(${pushParam(filters.territory)})`);
+
+  const territoryList = Array.from(
+    new Set(
+      [
+        ...(filters.territories ?? []),
+        ...(filters.territory ? [filters.territory] : []),
+      ]
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+  if (territoryList.length === 1) {
+    clauses.push(`LOWER(o.territory) = LOWER(${pushParam(territoryList[0])})`);
+  } else if (territoryList.length > 1) {
+    const placeholders = territoryList
+      .map((t) => `LOWER(${pushParam(t)})`)
+      .join(", ");
+    clauses.push(`LOWER(o.territory) IN (${placeholders})`);
+  }
+
+  // Filtro periodo (this_week | next_week | custom)
+  const periodKey = (filters.period || "all").toLowerCase();
+  if (periodKey === "this_week") {
+    const { startKey, endKey } = getWeekRangeRome(0);
+    const p1 = pushParam(formatDbTimestamp(romeMidnightUtc(startKey), db.dialect));
+    const p2 = pushParam(
+      formatDbTimestamp(romeMidnightUtc(addDaysYmd(endKey, 1)), db.dialect)
+    );
+    clauses.push(`m.match_date >= ${p1} AND m.match_date < ${p2}`);
+  } else if (periodKey === "next_week") {
+    const { startKey, endKey } = getWeekRangeRome(1);
+    const p1 = pushParam(formatDbTimestamp(romeMidnightUtc(startKey), db.dialect));
+    const p2 = pushParam(
+      formatDbTimestamp(romeMidnightUtc(addDaysYmd(endKey, 1)), db.dialect)
+    );
+    clauses.push(`m.match_date >= ${p1} AND m.match_date < ${p2}`);
+  } else if (periodKey === "custom") {
+    const ymdRe = /^\d{4}-\d{2}-\d{2}$/;
+    if (filters.dateFrom && ymdRe.test(filters.dateFrom)) {
+      const p1 = pushParam(
+        formatDbTimestamp(romeMidnightUtc(filters.dateFrom), db.dialect)
+      );
+      clauses.push(`m.match_date >= ${p1}`);
+    }
+    if (filters.dateTo && ymdRe.test(filters.dateTo)) {
+      const p2 = pushParam(
+        formatDbTimestamp(
+          romeMidnightUtc(addDaysYmd(filters.dateTo, 1)),
+          db.dialect
+        )
+      );
+      clauses.push(`m.match_date < ${p2}`);
+    }
   }
 
   const orFavoriteParts: string[] = [];
@@ -467,7 +593,10 @@ export async function listMatches(
       OR LOWER(g.name) LIKE ${like}
       OR LOWER(c.name) LIKE ${like}
       OR LOWER(COALESCE(v.name, '')) LIKE ${like}
+      OR LOWER(COALESCE(v.city, '')) LIKE ${like}
+      OR LOWER(COALESCE(v.province, '')) LIKE ${like}
       OR LOWER(o.name) LIKE ${like}
+      OR LOWER(o.territory) LIKE ${like}
     )`);
   }
 
@@ -1412,4 +1541,103 @@ export async function createFeedback(input: {
     [input.category, input.message, input.pageUrl, input.contact, input.userAgent]
   );
   return { id: res.lastInsertRowid ?? null };
+}
+
+export async function listTeamsDirectory(filters: {
+  q?: string;
+  org?: string;
+  territory?: string;
+  limit?: number;
+} = {}): Promise<{ teams: TeamDirectoryItemDto[]; total: number }> {
+  const db = await getDbClient();
+  const clauses: string[] = ["s.is_active = $1"];
+  const params: unknown[] = [true];
+
+  const pushParam = (val: unknown): string => {
+    params.push(val);
+    return `$${params.length}`;
+  };
+
+  if (filters.org) {
+    clauses.push(`UPPER(o.code) = UPPER(${pushParam(filters.org)})`);
+  }
+  if (filters.territory) {
+    clauses.push(`LOWER(o.territory) = LOWER(${pushParam(filters.territory)})`);
+  }
+  if (filters.q && filters.q.trim()) {
+    const like = pushParam(`%${filters.q.trim().toLowerCase()}%`);
+    clauses.push(`(
+      LOWER(t.name) LIKE ${like}
+      OR LOWER(COALESCE(t.club_name, '')) LIKE ${like}
+      OR LOWER(c.name) LIKE ${like}
+      OR LOWER(c.category) LIKE ${like}
+      OR LOWER(o.territory) LIKE ${like}
+    )`);
+  }
+
+  const baseWhere = clauses.join(" AND ");
+  const limit = filters.limit && filters.limit > 0 ? Math.min(filters.limit, 120) : 60;
+  const listParams = [...params, limit];
+  const pLimit = `$${listParams.length}`;
+
+  const [countRows, rows] = await Promise.all([
+    db.query<Record<string, unknown>>(
+      `
+      SELECT COUNT(*) AS cnt
+      FROM teams t
+      JOIN organizations o ON o.id = t.organization_id
+      JOIN seasons s ON s.id = t.season_id
+      JOIN competitions c ON c.id = t.competition_id
+      WHERE ${baseWhere}
+      `,
+      params
+    ),
+    db.query<Record<string, unknown>>(
+      `
+      SELECT
+        t.id,
+        t.name,
+        t.club_name,
+        o.code AS organization_code,
+        o.name AS organization_name,
+        o.territory,
+        c.name AS competition_name,
+        c.category,
+        c.gender,
+        sg.group_id,
+        g.name AS group_name
+      FROM teams t
+      JOIN organizations o ON o.id = t.organization_id
+      JOIN seasons s ON s.id = t.season_id
+      JOIN competitions c ON c.id = t.competition_id
+      LEFT JOIN (
+        SELECT team_id, MIN(group_id) AS group_id
+        FROM standings
+        GROUP BY team_id
+      ) sg ON sg.team_id = t.id
+      LEFT JOIN groups g ON g.id = sg.group_id
+      WHERE ${baseWhere}
+      ORDER BY t.name ASC, o.territory ASC
+      LIMIT ${pLimit}
+      `,
+      listParams
+    ),
+  ]);
+
+  return {
+    total: toNum(countRows[0]?.cnt ?? rows.length),
+    teams: rows.map((row) => ({
+      id: toNum(row.id),
+      name: String(row.name),
+      clubName: row.club_name ? String(row.club_name) : null,
+      organizationCode: String(row.organization_code),
+      organizationName: String(row.organization_name),
+      territory: String(row.territory),
+      competitionName: String(row.competition_name),
+      category: String(row.category),
+      gender: String(row.gender) as GenderType,
+      groupId: toNullableNum(row.group_id),
+      groupName: row.group_name ? String(row.group_name) : null,
+    })),
+  };
 }

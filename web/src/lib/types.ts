@@ -236,3 +236,36 @@ export interface FavoriteGroupRef {
   competitionName: string;
   orgCode: string;
 }
+
+export interface TeamDirectoryItemDto {
+  id: number;
+  name: string;
+  clubName: string | null;
+  organizationCode: string;
+  organizationName: string;
+  territory: string;
+  competitionName: string;
+  category: string;
+  gender: GenderType;
+  groupId: number | null;
+  groupName: string | null;
+}
+
+export interface SavedSearchFilters {
+  status: "upcoming" | "recent" | "all";
+  period: "all" | "this_week" | "next_week" | "custom";
+  dateFrom: string;
+  dateTo: string;
+  orgs: string[];
+  gender: string;
+  categories: string[];
+  territories: string[];
+  q: string;
+}
+
+export interface SavedSearchItem {
+  id: string;
+  name: string;
+  createdAt: string;
+  filters: SavedSearchFilters;
+}

@@ -11,6 +11,14 @@ function parseIdList(raw: string | null): number[] {
     .filter((id) => Number.isFinite(id) && id > 0);
 }
 
+function parseCsvList(raw: string | null): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
 export async function GET(request: NextRequest) {
   try {
     const sp = request.nextUrl.searchParams;
@@ -19,10 +27,16 @@ export async function GET(request: NextRequest) {
 
     const data = await listMatches({
       org: sp.get("org") || undefined,
+      orgs: parseCsvList(sp.get("orgs")),
       category: sp.get("category") || undefined,
+      categories: parseCsvList(sp.get("categories")),
       gender: sp.get("gender") || undefined,
       territory: sp.get("territory") || undefined,
+      territories: parseCsvList(sp.get("territories")),
       status: sp.get("status") || undefined,
+      period: sp.get("period") || undefined,
+      dateFrom: sp.get("dateFrom") || undefined,
+      dateTo: sp.get("dateTo") || undefined,
       groupIds: parseIdList(sp.get("groupIds")),
       teamIds: parseIdList(sp.get("teamIds")),
       q: sp.get("q") || undefined,

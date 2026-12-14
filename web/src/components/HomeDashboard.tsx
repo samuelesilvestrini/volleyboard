@@ -1,27 +1,31 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import {
-  AlertCircle,
-  CalendarClock,
-  CalendarDays,
-  CheckCircle2,
-  Filter,
+  Bookmark,
+  MapPin,
   Search,
+  Shield,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
-import { formatItalianDate } from "@/lib/links";
+import { useFavorites } from "@/lib/favorites";
 import type {
-  GroupSummaryDto,
   MatchCountsDto,
   MatchDto,
   MatchFilterOptionsDto,
+  SavedSearchFilters,
 } from "@/lib/types";
-import { FavoritesSection } from "./FavoritesSection";
-import { LeftSidebar } from "./LeftSidebar";
+import {
+  buildMatchSearchParams,
+  countActiveDrawerFilters,
+  DEFAULT_FILTERS,
+  FilterDrawer,
+} from "./FilterDrawer";
 import { MatchCard } from "./MatchCard";
 
-function romeDayKey(iso: string): string {
+function romeYmd(iso: string): string {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Europe/Rome",
     year: "numeric",
@@ -30,25 +34,49 @@ function romeDayKey(iso: string): string {
   }).format(new Date(iso));
 }
 
-function groupMatchesByDateOrRound(
+function getMondayAndSundayLabel(ymd: string): { key: string; label: string } {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const dow = (dt.getUTCDay() + 6) % 7; // 0 = Lun .. 6 = Dom
+  const mon = new Date(dt.getTime() - dow * 86400_000);
+  const sun = new Date(mon.getTime() + 6 * 86400_000);
+
+  const key = mon.toISOString().slice(0, 10);
+  const fmtMonth = (date: Date) =>
+    new Intl.DateTimeFormat("it-IT", { month: "short", timeZone: "UTC" })
+      .format(date)
+      .replace(".", "")
+      .toUpperCase();
+
+  const monDay = String(mon.getUTCDate()).padStart(2, "0");
+  const sunDay = String(sun.getUTCDate()).padStart(2, "0");
+  const monMonth = fmtMonth(mon);
+  const sunMonth = fmtMonth(sun);
+  const year = sun.getUTCFullYear();
+
+  const label =
+    monMonth === sunMonth
+      ? `${monDay} - ${sunDay} ${sunMonth} ${year}`
+      : `${monDay} ${monMonth} - ${sunDay} ${sunMonth} ${year}`;
+
+  return { key, label };
+}
+
+function groupMatchesByWeek(
   matches: MatchDto[]
 ): { key: string; label: string; items: MatchDto[] }[] {
   const map = new Map<string, { key: string; label: string; items: MatchDto[] }>();
   for (const m of matches) {
     let key: string;
     let label: string;
-
-    if (m.isBye) {
-      key = `bye-${m.roundLabel || "rip"}`;
-      label = m.roundLabel ? `Turni di riposo · ${m.roundLabel}` : "Turni di riposo";
-    } else if (!m.matchDate) {
-      key = `tbd-${m.roundLabel || "tbd"}`;
-      label = m.roundLabel ? `Data da definire · ${m.roundLabel}` : "Data da definire (TBD)";
+    if (!m.matchDate) {
+      key = "tbd";
+      label = "DATA DA DEFINIRE";
     } else {
-      const dayKey = romeDayKey(m.matchDate);
-      const formatted = formatItalianDate(m.matchDate);
-      key = `day-${dayKey}`;
-      label = m.roundLabel ? `${formatted} · ${m.roundLabel}` : formatted;
+      const ymd = romeYmd(m.matchDate);
+      const wk = getMondayAndSundayLabel(ymd);
+      key = `wk-${wk.key}`;
+      label = wk.label;
     }
 
     const bucket = map.get(key);
@@ -61,36 +89,36 @@ function groupMatchesByDateOrRound(
   return Array.from(map.values());
 }
 
-const SELECT_CLASSES =
-  "rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-blue-500";
-const OPTION_CLASSES =
-  "bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100";
+const CATEGORY_LABELS: Record<string, string> = {
+  __serie_b__: "Serie B",
+  __divisioni__: "Divisioni",
+  __open__: "Open",
+  __misto__: "Misto",
+  __giovanili__: "Giovanili",
+};
 
 export function HomeDashboard({
   initialMatches,
   initialTotal,
   initialCounts,
   filterOptions,
-  initialGroups,
 }: {
   initialMatches: MatchDto[];
   initialTotal: number;
   initialCounts: MatchCountsDto;
   filterOptions: MatchFilterOptionsDto;
-  initialGroups: GroupSummaryDto[];
 }) {
+  const { myTeam, savedSearches, saveSearch, deleteSavedSearch, hydrated } =
+    useFavorites();
+
   const [matches, setMatches] = useState<MatchDto[]>(initialMatches);
   const [total, setTotal] = useState<number>(initialTotal);
   const [counts, setCounts] = useState<MatchCountsDto>(initialCounts);
   const [loading, setLoading] = useState(false);
 
-  const [query, setQuery] = useState("");
-  const [org, setOrg] = useState("");
-  const [gender, setGender] = useState("");
-  const [territory, setTerritory] = useState("");
-  const [category, setCategory] = useState("");
-  const [status, setStatus] = useState("all");
-  const [showMoreFilters, setShowMoreFilters] = useState(false);
+  const [filters, setFilters] = useState<SavedSearchFilters>(DEFAULT_FILTERS);
+  const [onlyMyTeam, setOnlyMyTeam] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const isFirstRender = useRef(true);
   useEffect(() => {
@@ -102,13 +130,10 @@ export function HomeDashboard({
     const controller = new AbortController();
     const timer = setTimeout(() => {
       setLoading(true);
-      const params = new URLSearchParams();
-      if (query.trim()) params.set("q", query.trim());
-      if (org) params.set("org", org);
-      if (gender) params.set("gender", gender);
-      if (territory) params.set("territory", territory);
-      if (category) params.set("category", category);
-      if (status && status !== "all") params.set("status", status);
+      const params = buildMatchSearchParams(filters, {
+        teamIds: onlyMyTeam && myTeam ? [myTeam.id] : undefined,
+        limit: 120,
+      });
 
       fetch(`/api/matches?${params.toString()}`, { signal: controller.signal })
         .then((res) => res.json())
@@ -125,345 +150,346 @@ export function HomeDashboard({
         })
         .catch(() => undefined)
         .finally(() => setLoading(false));
-    }, 160);
+    }, 150);
 
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query, org, gender, territory, category, status]);
+  }, [filters, onlyMyTeam, myTeam]);
 
-  const groupedMatches = useMemo(
-    () => groupMatchesByDateOrRound(matches),
-    [matches]
-  );
+  // Se l'utente rimuove la propria squadra, disattiva il filtro rapido
+  useEffect(() => {
+    if (!myTeam && onlyMyTeam) {
+      setOnlyMyTeam(false);
+    }
+  }, [myTeam, onlyMyTeam]);
 
-  const activeFiltersCount = [org, gender, territory, org ? category : ""].filter(
-    Boolean
-  ).length;
+  const groupedWeeks = useMemo(() => groupMatchesByWeek(matches), [matches]);
+  const activeFilterCount = countActiveDrawerFilters(filters);
 
-  const availableCategories = org
-    ? (filterOptions.categoriesByOrg[org] ?? [])
-    : [];
+  const hasAnyActiveFilter =
+    activeFilterCount > 0 || Boolean(filters.q.trim()) || onlyMyTeam;
 
-  const handleOrgChange = (nextOrg: string) => {
-    setOrg(nextOrg);
-    setCategory("");
-  };
-
-  const statusLabels: Record<string, string> = {
-    today: "Oggi",
-    upcoming: "In programma",
-    recent: "Risultati",
-    postponed_tbd: "Rinvii / TBD",
-  };
-
-  const resetFilters = () => {
-    setQuery("");
-    setOrg("");
-    setGender("");
-    setTerritory("");
-    setCategory("");
-    setStatus("all");
+  const resetAll = () => {
+    setFilters(DEFAULT_FILTERS);
+    setOnlyMyTeam(false);
   };
 
   return (
-    <div className="flex flex-col gap-6 lg:flex-row lg:items-start">
-      {/* Sidebar Sinistra fissa w-72 su desktop */}
-      <LeftSidebar
-        groups={initialGroups}
-        selectedOrg={org}
-        onSelectOrg={handleOrgChange}
-      />
+    <div className="space-y-4">
+      {/* Header Ricerca + Pulsante Filtri + Pulsante Mappa */}
+      <section className="space-y-3">
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="search"
+              value={filters.q}
+              onChange={(e) =>
+                setFilters((prev) => ({ ...prev, q: e.target.value }))
+              }
+              placeholder="Cerca squadra, palestra, città o girone..."
+              className="w-full rounded-full border border-[#1f2937] bg-[#111827] py-3 pl-11 pr-9 text-sm font-medium text-[#f9fafb] placeholder:text-slate-500 transition-colors focus:border-[#3b82f6] focus:bg-[#111827] focus:outline-none"
+            />
+            {filters.q && (
+              <button
+                type="button"
+                onClick={() => setFilters((prev) => ({ ...prev, q: "" }))}
+                aria-label="Pulisci ricerca"
+                className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
 
-      {/* Area Principale ampia */}
-      <div className="min-w-0 flex-1 space-y-4">
-        <div className="lg:hidden">
-          <FavoritesSection />
+          <button
+            type="button"
+            onClick={() => setDrawerOpen(true)}
+            className={`inline-flex shrink-0 items-center gap-2 rounded-full border px-4 py-3 text-xs font-extrabold transition-all ${
+              activeFilterCount > 0
+                ? "border-[#3b82f6] bg-[#3b82f6] text-white shadow-md shadow-[#3b82f6]/25 hover:bg-[#2563eb]"
+                : "border-[#1f2937] bg-[#111827] text-[#f9fafb] hover:border-[#3b82f6]/70"
+            }`}
+          >
+            <SlidersHorizontal className="h-4 w-4" />
+            <span>Filtri</span>
+            {activeFilterCount > 0 && (
+              <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-white px-1.5 text-[10px] font-black text-[#090d16]">
+                {activeFilterCount}
+              </span>
+            )}
+          </button>
+
+          <Link
+            href="/mappa"
+            aria-label="Apri mappa palestre"
+            title="Mappa palestre"
+            className="inline-flex h-[46px] w-[46px] shrink-0 items-center justify-center rounded-full border border-[#1f2937] bg-[#111827] text-[#60a5fa] transition-colors hover:border-[#3b82f6] hover:bg-[#3b82f6]/15 hover:text-white"
+          >
+            <MapPin className="h-5 w-5" />
+          </Link>
         </div>
 
-        {/* 4 Box Contatori cliccabili come filtri attivi */}
-        <section
-          aria-label="Filtri rapidi per stato"
-          className="grid grid-cols-2 gap-2.5 sm:grid-cols-4"
-        >
-          <button
-            type="button"
-            onClick={() => setStatus(status === "today" ? "all" : "today")}
-            aria-pressed={status === "today"}
-            className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-all ${
-              status === "today"
-                ? "border-blue-700 bg-blue-50 ring-1 ring-blue-700 dark:border-blue-500 dark:bg-blue-950/60 dark:ring-blue-500"
-                : "border-slate-200 bg-white hover:border-blue-400 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-600"
-            }`}
-          >
-            <div>
-              <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Oggi
-              </span>
-              <span className="text-base font-extrabold leading-tight tabular-nums text-slate-900 dark:text-slate-100">
-                {counts.today}
-              </span>
+        {/* Barra Rapida: Prossime/Giocate + La mia squadra + Ricerche salvate */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Quick segmented Prossime | Giocate */}
+            <div className="inline-flex rounded-full border border-[#1f2937] bg-[#111827] p-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setFilters((prev) => ({ ...prev, status: "upcoming" }))
+                }
+                className={`rounded-full px-3 py-1 text-xs font-bold transition-colors ${
+                  filters.status === "upcoming"
+                    ? "bg-[#3b82f6] text-white"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Prossime ({counts.upcoming.toLocaleString("it-IT")})
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setFilters((prev) => ({ ...prev, status: "recent" }))
+                }
+                className={`rounded-full px-3 py-1 text-xs font-bold transition-colors ${
+                  filters.status === "recent"
+                    ? "bg-[#3b82f6] text-white"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Giocate ({counts.recent.toLocaleString("it-IT")})
+              </button>
             </div>
-            <CalendarDays className="h-4 w-4 shrink-0 text-blue-700 dark:text-blue-400" />
-          </button>
 
-          <button
-            type="button"
-            onClick={() => setStatus(status === "upcoming" ? "all" : "upcoming")}
-            aria-pressed={status === "upcoming"}
-            className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-all ${
-              status === "upcoming"
-                ? "border-blue-700 bg-blue-50 ring-1 ring-blue-700 dark:border-blue-500 dark:bg-blue-950/60 dark:ring-blue-500"
-                : "border-slate-200 bg-white hover:border-blue-400 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-600"
-            }`}
-          >
-            <div>
-              <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                In programma
-              </span>
-              <span className="text-base font-extrabold leading-tight tabular-nums text-slate-900 dark:text-slate-100">
-                {counts.upcoming}
-              </span>
-            </div>
-            <CalendarClock className="h-4 w-4 shrink-0 text-blue-700 dark:text-blue-400" />
-          </button>
+            {/* Pillola rapida "La mia squadra" in Ambra/Oro */}
+            {hydrated && myTeam && (
+              <button
+                type="button"
+                onClick={() => setOnlyMyTeam((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-extrabold transition-all ${
+                  onlyMyTeam
+                    ? "border-[#f59e0b] bg-[#f59e0b] text-[#090d16] shadow-md shadow-[#f59e0b]/25"
+                    : "border-[#f59e0b]/40 bg-[#f59e0b]/10 text-[#fbbf24] hover:border-[#f59e0b]"
+                }`}
+              >
+                <Shield
+                  className={`h-3.5 w-3.5 ${
+                    onlyMyTeam ? "fill-[#090d16]" : "fill-[#f59e0b]/20"
+                  }`}
+                />
+                <span className="max-w-[160px] truncate">{myTeam.name}</span>
+              </button>
+            )}
+          </div>
 
-          <button
-            type="button"
-            onClick={() => setStatus(status === "recent" ? "all" : "recent")}
-            aria-pressed={status === "recent"}
-            className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-all ${
-              status === "recent"
-                ? "border-blue-700 bg-blue-50 ring-1 ring-blue-700 dark:border-blue-500 dark:bg-blue-950/60 dark:ring-blue-500"
-                : "border-slate-200 bg-white hover:border-blue-400 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-600"
-            }`}
-          >
-            <div>
-              <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Risultati
-              </span>
-              <span className="text-base font-extrabold leading-tight tabular-nums text-slate-900 dark:text-slate-100">
-                {counts.recent}
-              </span>
-            </div>
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-blue-700 dark:text-blue-400" />
-          </button>
+          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 tabular-nums">
+            {loading
+              ? "Aggiornamento..."
+              : total > matches.length
+                ? `Mostrate ${matches.length} di ${total.toLocaleString("it-IT")} gare`
+                : `${total.toLocaleString("it-IT")} gare`}
+          </span>
+        </div>
 
-          <button
-            type="button"
-            onClick={() =>
-              setStatus(status === "postponed_tbd" ? "all" : "postponed_tbd")
-            }
-            aria-pressed={status === "postponed_tbd"}
-            className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-all ${
-              status === "postponed_tbd"
-                ? "border-orange-500 bg-orange-50 ring-1 ring-orange-500 dark:border-orange-500 dark:bg-orange-950/50"
-                : "border-slate-200 bg-white hover:border-orange-400 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-orange-500"
-            }`}
-          >
-            <div>
-              <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Rinvii / TBD
-              </span>
-              <span className="text-base font-extrabold leading-tight tabular-nums text-orange-500">
-                {counts.postponedTbd}
-              </span>
-            </div>
-            <AlertCircle className="h-4 w-4 shrink-0 text-orange-500" />
-          </button>
-        </section>
+        {/* Chip Filtri Attivi */}
+        {hasAnyActiveFilter && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {filters.period !== "all" && (
+              <button
+                type="button"
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    period: "all",
+                    dateFrom: "",
+                    dateTo: "",
+                  }))
+                }
+                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
+              >
+                <span>
+                  {filters.period === "this_week"
+                    ? "Questa settimana"
+                    : filters.period === "next_week"
+                      ? "Prossima settimana"
+                      : `${filters.dateFrom || "..."} → ${filters.dateTo || "..."}`}
+                </span>
+                <X className="h-3 w-3" />
+              </button>
+            )}
 
-        {/* Barra Ricerca + Filtri combinabili (senza riga pillole duplicate) */}
-        <section className="space-y-2.5 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center gap-2">
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Cerca squadra, girone, palestra o ente..."
-                className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-8 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-500 dark:focus:bg-slate-950"
-              />
-              {query && (
-                <button
-                  type="button"
-                  onClick={() => setQuery("")}
-                  aria-label="Pulisci ricerca"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              )}
-            </div>
+            {filters.orgs.map((o) => (
+              <button
+                key={`chip-org-${o}`}
+                type="button"
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    orgs: f.orgs.filter((x) => x !== o),
+                  }))
+                }
+                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
+              >
+                <span>{o === "LEGAVOLLEY" ? "Lega Volley" : o}</span>
+                <X className="h-3 w-3" />
+              </button>
+            ))}
+
+            {filters.gender && (
+              <button
+                type="button"
+                onClick={() => setFilters((f) => ({ ...f, gender: "" }))}
+                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
+              >
+                <span>
+                  {filters.gender === "M"
+                    ? "Maschile"
+                    : filters.gender === "F"
+                      ? "Femminile"
+                      : "Misto"}
+                </span>
+                <X className="h-3 w-3" />
+              </button>
+            )}
+
+            {filters.categories.map((c) => (
+              <button
+                key={`chip-cat-${c}`}
+                type="button"
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    categories: f.categories.filter((x) => x !== c),
+                  }))
+                }
+                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
+              >
+                <span>{CATEGORY_LABELS[c] ?? c}</span>
+                <X className="h-3 w-3" />
+              </button>
+            ))}
+
+            {filters.territories.map((t) => (
+              <button
+                key={`chip-terr-${t}`}
+                type="button"
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    territories: f.territories.filter((x) => x !== t),
+                  }))
+                }
+                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
+              >
+                <span>{t}</span>
+                <X className="h-3 w-3" />
+              </button>
+            ))}
 
             <button
               type="button"
-              onClick={() => setShowMoreFilters((prev) => !prev)}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
-                showMoreFilters || activeFiltersCount > 0
-                  ? "border-blue-700 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-400"
-                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
-              }`}
+              onClick={resetAll}
+              className="ml-1 text-[11px] font-bold text-slate-400 hover:text-white hover:underline"
             >
-              <Filter className="h-3.5 w-3.5" />
-              <span>Filtri</span>
-              {activeFiltersCount > 0 && (
-                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-blue-700 px-1 text-[10px] font-bold text-white dark:bg-blue-500">
-                  {activeFiltersCount}
-                </span>
-              )}
+              Azzera tutto
             </button>
           </div>
+        )}
 
-          {(showMoreFilters || activeFiltersCount > 0) && (
-            <div
-              className={`grid grid-cols-2 gap-2 border-t border-slate-100 pt-2.5 dark:border-slate-800 ${
-                org ? "sm:grid-cols-4" : "sm:grid-cols-3"
-              }`}
-            >
-              <select
-                aria-label="Filtra per ente"
-                value={org}
-                onChange={(e) => handleOrgChange(e.target.value)}
-                className={SELECT_CLASSES}
+        {/* Ricerche salvate in localStorage */}
+        {hydrated && savedSearches.length > 0 && (
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 vb-scroll">
+            <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+              <Bookmark className="h-3 w-3 text-[#f59e0b]" />
+              Salvate:
+            </span>
+            {savedSearches.map((item) => (
+              <div
+                key={item.id}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#1f2937] bg-[#111827] pl-3 pr-1.5 py-1 text-[11px] font-semibold text-slate-200"
               >
-                <option value="" className={OPTION_CLASSES}>
-                  Tutti gli enti
-                </option>
-                {filterOptions.organizations.map((o) => (
-                  <option key={o.code} value={o.code} className={OPTION_CLASSES}>
-                    {o.code === "LEGAVOLLEY" ? "Lega Volley" : o.code} — {o.name}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Filtra per genere"
-                value={gender}
-                onChange={(e) => setGender(e.target.value)}
-                className={SELECT_CLASSES}
-              >
-                <option value="" className={OPTION_CLASSES}>
-                  Tutti i generi
-                </option>
-                <option value="M" className={OPTION_CLASSES}>
-                  Maschile (M)
-                </option>
-                <option value="F" className={OPTION_CLASSES}>
-                  Femminile (F)
-                </option>
-                <option value="MIXED" className={OPTION_CLASSES}>
-                  Misto
-                </option>
-              </select>
-
-              {org !== "" && (
-                <select
-                  aria-label="Filtra per categoria"
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                  className={SELECT_CLASSES}
-                >
-                  <option value="" className={OPTION_CLASSES}>
-                    Tutte le categorie ({availableCategories.length})
-                  </option>
-                  {availableCategories.map((c) => (
-                    <option key={c} value={c} className={OPTION_CLASSES}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              )}
-
-              <select
-                aria-label="Filtra per territorio"
-                value={territory}
-                onChange={(e) => setTerritory(e.target.value)}
-                className={SELECT_CLASSES}
-              >
-                <option value="" className={OPTION_CLASSES}>
-                  Tutti i territori
-                </option>
-                {filterOptions.territories.map((t) => (
-                  <option key={t} value={t} className={OPTION_CLASSES}>
-                    {t}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </section>
-
-        {/* Contatore + filtro attivo + Reset */}
-        <div className="flex items-center justify-between px-1">
-          <div className="flex items-center gap-2">
-            <h1 className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              {loading
-                ? "Aggiornamento..."
-                : total > matches.length
-                  ? `Mostrate ${matches.length} di ${total} partite`
-                  : `${total} partite`}
-              {org ? ` · ${org}` : ""}
-            </h1>
-            {status !== "all" && statusLabels[status] && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-bold text-blue-700 dark:bg-blue-950/70 dark:text-blue-400">
-                {statusLabels[status]}
                 <button
                   type="button"
-                  onClick={() => setStatus("all")}
-                  aria-label="Rimuovi filtro stato"
-                  className="hover:text-slate-900 dark:hover:text-white"
+                  onClick={() => {
+                    setOnlyMyTeam(false);
+                    setFilters(item.filters);
+                  }}
+                  className="hover:text-[#60a5fa]"
+                >
+                  {item.name}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => deleteSavedSearch(item.id)}
+                  aria-label={`Elimina ricerca ${item.name}`}
+                  className="rounded-full p-0.5 text-slate-500 hover:bg-[#1f2937] hover:text-white"
                 >
                   <X className="h-3 w-3" />
                 </button>
-              </span>
-            )}
-          </div>
-          {(activeFiltersCount > 0 || query || status !== "all") && (
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="text-xs font-semibold text-blue-700 hover:underline dark:text-blue-400"
-            >
-              Reimposta filtri
-            </button>
-          )}
-        </div>
-
-        {/* Lista partite raggruppate per Data / Giornata */}
-        {groupedMatches.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center dark:border-slate-800 dark:bg-slate-900">
-            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Nessuna partita trovata con questi filtri
-            </p>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Prova a rimuovere uno dei filtri o a cercare un&apos;altra squadra.
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {groupedMatches.map((section) => (
-              <section key={section.key} className="space-y-2">
-                <div className="flex items-center justify-between rounded-xl bg-slate-200/80 px-3 py-1.5 dark:bg-slate-800/80">
-                  <h2 className="text-[11px] font-extrabold uppercase tracking-wide text-slate-700 dark:text-slate-200">
-                    {section.label}
-                  </h2>
-                  <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-bold tabular-nums text-slate-600 dark:bg-slate-900 dark:text-slate-300">
-                    {section.items.length}
-                  </span>
-                </div>
-                <div className="space-y-2">
-                  {section.items.map((m) => (
-                    <MatchCard key={m.id} match={m} />
-                  ))}
-                </div>
-              </section>
+              </div>
             ))}
           </div>
         )}
-      </div>
+      </section>
+
+      {/* Lista Partite Raggruppata per Settimana */}
+      {groupedWeeks.length === 0 ? (
+        <div className="rounded-2xl border border-[#1f2937] bg-[#111827] px-6 py-12 text-center">
+          <p className="text-sm font-extrabold text-[#f9fafb]">
+            Nessuna partita trovata con questi filtri
+          </p>
+          <p className="mt-1 text-xs text-slate-400">
+            Prova ad allargare il periodo, selezionare un altro circuito o rimuovere un filtro.
+          </p>
+          {hasAnyActiveFilter && (
+            <button
+              type="button"
+              onClick={resetAll}
+              className="mt-4 inline-flex items-center rounded-full bg-[#3b82f6] px-4 py-2 text-xs font-extrabold text-white hover:bg-[#2563eb]"
+            >
+              Mostra tutte le prossime partite
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {groupedWeeks.map((week) => (
+            <section key={week.key} className="space-y-2.5">
+              {/* Intestazione Settimana a Pillola Blu + Conteggio a destra */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center rounded-full bg-[#3b82f6] px-3.5 py-1 text-[11px] font-black uppercase tracking-wider text-white shadow-sm shadow-[#3b82f6]/30">
+                  {week.label}
+                </span>
+                <span className="text-xs font-bold tabular-nums text-slate-400">
+                  {week.items.length}{" "}
+                  {week.items.length === 1 ? "gara" : "gare"}
+                </span>
+              </div>
+
+              <div className="space-y-2.5">
+                {week.items.map((m) => (
+                  <MatchCard key={m.id} match={m} />
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
+
+      {/* Drawer Filtri "Zero Tendine" */}
+      <FilterDrawer
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        value={filters}
+        onApply={(next) => setFilters(next)}
+        onSaveSearch={(name, next) => saveSearch(name, next)}
+        filterOptions={filterOptions}
+        myTeamId={onlyMyTeam && myTeam ? myTeam.id : null}
+      />
     </div>
   );
 }

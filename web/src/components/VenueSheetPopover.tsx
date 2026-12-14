@@ -160,9 +160,9 @@ export function VenueSheetPopover({ venue }: { venue: VenueDto }) {
         type="button"
         onClick={() => setOpen((prev) => !prev)}
         title={`Indicazioni per ${venue.name}`}
-        className="inline-flex max-w-full items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-blue-50 hover:text-blue-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:bg-blue-950/70 dark:hover:text-blue-400"
+        className="inline-flex max-w-full items-center gap-1 rounded-lg border border-[#1f2937] bg-[#090d16] px-2 py-0.5 text-[11px] font-semibold text-slate-300 transition-colors hover:border-[#3b82f6] hover:text-[#60a5fa]"
       >
-        <MapPin className="h-3 w-3 shrink-0 text-orange-500" />
+        <MapPin className="h-3 w-3 shrink-0 text-[#3b82f6]" />
         <span className="truncate">{venue.name}</span>
       </button>
 

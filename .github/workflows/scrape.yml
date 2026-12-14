@@ -79,7 +79,7 @@ jobs:
       - name: Scrape national championships (Lega Volley + FIPAV)
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+          SCRAPER_USER_AGENT: "${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://...)' }}"
           SCRAPER_RATE_LIMIT_SECONDS: ${{ vars.SCRAPER_RATE_LIMIT_SECONDS || '1.8' }}
         run: |
           volleyboard-scraper scrape --adapter legavolley
@@ -88,7 +88,7 @@ jobs:
       - name: Scrape active CSI committees (current week or single target)
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+          SCRAPER_USER_AGENT: "${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://...)' }}"
         run: |
           if [ "${{ github.event.inputs.mode }}" = "single_committee" ]; then
             COMMITTEE="${{ github.event.inputs.committee || 'Modena' }}"
@@ -101,7 +101,7 @@ jobs:
         if: ${{ github.event.inputs.geocode != 'false' }}
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+          SCRAPER_USER_AGENT: "${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://...)' }}"
           NOMINATIM_EMAIL: ${{ vars.NOMINATIM_EMAIL || '' }}
         run: |
           LIMIT="${{ github.event.inputs.geocode_limit || '40' }}"
@@ -151,7 +151,7 @@ jobs:
       - name: Full national scrape (CSI all Italy + Lega Volley + FIPAV)
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+          SCRAPER_USER_AGENT: "${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://...)' }}"
           SCRAPER_RATE_LIMIT_SECONDS: ${{ vars.SCRAPER_RATE_LIMIT_SECONDS || '1.8' }}
         run: |
           volleyboard-scraper scrape \
@@ -165,7 +165,7 @@ jobs:
         if: ${{ github.event.inputs.geocode != 'false' }}
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+          SCRAPER_USER_AGENT: "${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://...)' }}"
           NOMINATIM_EMAIL: ${{ vars.NOMINATIM_EMAIL || '' }}
         run: |
           LIMIT="${{ github.event.inputs.geocode_limit || '100' }}"

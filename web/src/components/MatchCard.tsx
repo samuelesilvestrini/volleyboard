@@ -1,256 +1,461 @@
 "use client";
 
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { Star } from "lucide-react";
+import {
+  CalendarPlus,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  MapPin,
+  MoreVertical,
+  Share2,
+  Shield,
+} from "lucide-react";
 import { useFavorites } from "@/lib/favorites";
-import { formatItalianDate, formatItalianTime } from "@/lib/links";
+import {
+  buildGoogleCalendarUrl,
+  buildMatchShareText,
+  buildVenueNavUrls,
+  buildWhatsAppMatchUrl,
+  formatItalianTime,
+} from "@/lib/links";
 import type { MatchDto } from "@/lib/types";
-import { CalendarActionButton, ShareActionButton } from "./MatchActionsMenu";
 import { GenderBadge, MatchStatusPill, OrgBadge } from "./OrgBadge";
-import { TeamAvatar } from "./TeamAvatar";
 import { VenueSheetPopover } from "./VenueSheetPopover";
+
+function extractDatePartsRome(iso: string | null): {
+  month: string;
+  day: string;
+  weekday: string;
+  time: string;
+} | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const month = new Intl.DateTimeFormat("it-IT", {
+    timeZone: "Europe/Rome",
+    month: "short",
+  })
+    .format(d)
+    .replace(".", "")
+    .toUpperCase();
+  const day = new Intl.DateTimeFormat("it-IT", {
+    timeZone: "Europe/Rome",
+    day: "2-digit",
+  }).format(d);
+  const weekday = new Intl.DateTimeFormat("it-IT", {
+    timeZone: "Europe/Rome",
+    weekday: "short",
+  })
+    .format(d)
+    .replace(".", "")
+    .toUpperCase();
+  const time = formatItalianTime(iso);
+  return { month, day, weekday, time };
+}
 
 export function MatchCard({
   match,
   showGroupMeta = true,
-  showDate = false,
 }: {
   match: MatchDto;
   showGroupMeta?: boolean;
   showDate?: boolean;
 }) {
-  const { isTeamFavorite, toggleTeam } = useFavorites();
+  const { isMyTeam, setMyTeam } = useFavorites();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
 
-  const homeFav = isTeamFavorite(match.homeTeam.id);
-  const awayFav = match.awayTeam ? isTeamFavorite(match.awayTeam.id) : false;
+  const homeIsMine = isMyTeam(match.homeTeam.id);
+  const awayIsMine = match.awayTeam ? isMyTeam(match.awayTeam.id) : false;
+  const involvesMyTeam = homeIsMine || awayIsMine;
 
   const isFinished = match.status === "FINISHED";
   const hasScore = match.homeSets !== null && match.awaySets !== null;
   const homeWon = isFinished && hasScore && match.homeSets! > match.awaySets!;
   const awayWon = isFinished && hasScore && match.awaySets! > match.homeSets!;
 
-  const handleToggleTeam = (teamId: number, teamName: string) => {
-    toggleTeam({
-      id: teamId,
-      name: teamName,
-      groupId: match.groupId,
-      groupName: match.groupName,
-      orgCode: match.organizationCode,
-    });
+  const dateParts = extractDatePartsRome(match.matchDate);
+  const gcalUrl = buildGoogleCalendarUrl(match);
+  const venueUrls = match.venue ? buildVenueNavUrls(match.venue) : null;
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [menuOpen]);
+
+  const handleSetMyTeam = (teamId: number, teamName: string) => {
+    if (isMyTeam(teamId)) {
+      setMyTeam(null);
+    } else {
+      setMyTeam({
+        id: teamId,
+        name: teamName,
+        groupId: match.groupId,
+        groupName: match.groupName,
+        orgCode: match.organizationCode,
+      });
+    }
+    setMenuOpen(false);
   };
 
+  const handleShare = async () => {
+    const text = buildMatchShareText(match);
+    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+      try {
+        await navigator.share({
+          title: `${match.homeTeam.name} vs ${match.awayTeam?.name ?? "Riposa"}`,
+          text,
+        });
+        setMenuOpen(false);
+        return;
+      } catch {
+        // Fallback copia
+      }
+    }
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => {
+        setCopied(false);
+        setMenuOpen(false);
+      }, 1100);
+    }
+  };
+
+  const venueLocation = match.venue
+    ? [match.venue.city, match.venue.province ? `(${match.venue.province})` : null]
+        .filter(Boolean)
+        .join(" ")
+    : "";
+
   return (
-    <article className="relative rounded-xl border border-slate-200 bg-white px-3 py-2.5 shadow-sm transition-colors hover:border-blue-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-600/60">
-      {showGroupMeta && (
-        <div className="mb-1.5 flex items-center gap-1.5">
-          <OrgBadge code={match.organizationCode} />
-          <GenderBadge gender={match.gender} />
-          <Link
-            href={`/gironi/${match.groupId}`}
-            className="truncate text-[11px] font-semibold text-slate-600 transition-colors hover:text-blue-700 hover:underline dark:text-slate-400 dark:hover:text-blue-400"
-          >
-            {match.category} · {match.groupName}
-          </Link>
+    <article
+      className={`relative rounded-2xl border bg-[#111827] px-3.5 py-3 transition-all ${
+        involvesMyTeam
+          ? "border-[#f59e0b]/60 ring-1 ring-[#f59e0b]/20"
+          : "border-[#1f2937] hover:border-[#3b82f6]/55"
+      }`}
+    >
+      {involvesMyTeam && (
+        <div className="mb-2 inline-flex items-center gap-1 rounded-full bg-[#f59e0b]/15 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-[#fbbf24]">
+          <Shield className="h-3 w-3 fill-[#f59e0b]/30" />
+          <span>La mia squadra</span>
         </div>
       )}
 
-      {match.isBye ? (
-        <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-100 px-2.5 py-2 dark:bg-slate-950">
-          <div className="group/team flex min-w-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                handleToggleTeam(match.homeTeam.id, match.homeTeam.name)
-              }
-              aria-label={`Segui ${match.homeTeam.name}`}
-              className={`shrink-0 transition-opacity ${
-                homeFav
-                  ? "opacity-100 text-orange-500"
-                  : "opacity-30 text-slate-400 group-hover/team:opacity-80 hover:!opacity-100 hover:text-orange-500 dark:text-slate-500"
-              }`}
-            >
-              <Star
-                className={`h-3.5 w-3.5 ${
-                  homeFav ? "fill-orange-500 text-orange-500" : ""
+      {/* Griglia pulita a 3 colonne */}
+      <div className="flex items-stretch gap-3">
+        {/* Colonna 1: Blocco Data / Ora fisso a sinistra */}
+        <div className="flex w-[64px] shrink-0 flex-col items-center justify-center rounded-xl border border-[#1f2937] bg-[#090d16] px-1.5 py-2 text-center">
+          {dateParts ? (
+            <>
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                {dateParts.month}
+              </span>
+              <span className="my-0.5 text-xl font-black leading-none tabular-nums text-[#f9fafb]">
+                {dateParts.day}
+              </span>
+              <span className="text-[10px] font-bold uppercase text-slate-500">
+                {dateParts.weekday}
+              </span>
+              <span
+                className={`mt-1 text-[11px] font-extrabold tabular-nums ${
+                  match.status === "LIVE"
+                    ? "text-[#fbbf24]"
+                    : isFinished
+                      ? "text-slate-400"
+                      : "text-[#60a5fa]"
                 }`}
-              />
-            </button>
-            <TeamAvatar name={match.homeTeam.name} size="xs" />
-            <Link
-              href={`/squadre/${match.homeTeam.id}`}
-              className="truncate text-xs font-semibold text-slate-800 hover:text-blue-700 dark:text-slate-100 dark:hover:text-blue-400"
-            >
-              {match.homeTeam.name}
-            </Link>
-          </div>
-          <MatchStatusPill status={match.status} isBye={true} />
+              >
+                {match.status === "LIVE" ? "LIVE" : dateParts.time}
+              </span>
+            </>
+          ) : (
+            <MatchStatusPill status={match.status} isBye={match.isBye} />
+          )}
         </div>
-      ) : (
-        <div className="flex items-stretch gap-2.5">
-          {/* Colonna sinistra: solo orario + stato (senza ripetere data) */}
-          <div className="flex w-14 shrink-0 flex-col items-center justify-center border-r border-slate-200 pr-2 text-center dark:border-slate-800">
-            {match.status === "LIVE" ||
-            match.status === "POSTPONED" ||
-            match.status === "TBD" ||
-            match.status === "CANCELLED" ? (
-              <MatchStatusPill status={match.status} isBye={false} />
-            ) : (
-              <>
-                <span className="text-xs font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                  {formatItalianTime(match.matchDate)}
-                </span>
-                {showDate && match.matchDate && (
-                  <span className="text-[10px] font-medium tabular-nums text-slate-500 dark:text-slate-400">
-                    {formatItalianDate(match.matchDate).replace(/^[a-zA-Z]{3}\s*/, "")}
+
+        {/* Colonna 2: Squadre + Girone + Palestra/Città */}
+        <div className="flex min-w-0 flex-1 flex-col justify-between gap-1.5">
+          {match.isBye ? (
+            <div className="flex items-center justify-between gap-2 py-1">
+              <Link
+                href={`/squadre/${match.homeTeam.id}`}
+                className="truncate text-sm font-bold text-[#f9fafb] hover:text-[#60a5fa]"
+              >
+                {match.homeTeam.name}
+              </Link>
+              <MatchStatusPill status={match.status} isBye={true} />
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {/* Casa */}
+              <div className="flex items-center justify-between gap-2">
+                <Link
+                  href={`/squadre/${match.homeTeam.id}`}
+                  className={`flex min-w-0 items-center gap-1.5 truncate text-[14px] leading-snug transition-colors hover:text-[#60a5fa] ${
+                    homeIsMine
+                      ? "font-extrabold text-[#fbbf24]"
+                      : homeWon
+                        ? "font-extrabold text-[#f9fafb]"
+                        : awayWon
+                          ? "font-medium text-slate-400"
+                          : "font-bold text-[#f9fafb]"
+                  }`}
+                >
+                  {homeIsMine && (
+                    <Shield className="h-3.5 w-3.5 shrink-0 fill-[#f59e0b]/25 text-[#f59e0b]" />
+                  )}
+                  <span className="truncate">{match.homeTeam.name}</span>
+                </Link>
+
+                {hasScore && (
+                  <span
+                    className={`inline-flex h-6 min-w-7 shrink-0 items-center justify-center rounded-lg px-1.5 text-xs font-black tabular-nums ${
+                      homeWon
+                        ? "bg-[#3b82f6] text-white"
+                        : "bg-[#1f2937] text-slate-300"
+                    }`}
+                  >
+                    {match.homeSets}
                   </span>
                 )}
-              </>
+              </div>
+
+              {/* Ospite */}
+              {match.awayTeam && (
+                <div className="flex items-center justify-between gap-2">
+                  <Link
+                    href={`/squadre/${match.awayTeam.id}`}
+                    className={`flex min-w-0 items-center gap-1.5 truncate text-[14px] leading-snug transition-colors hover:text-[#60a5fa] ${
+                      awayIsMine
+                        ? "font-extrabold text-[#fbbf24]"
+                        : awayWon
+                          ? "font-extrabold text-[#f9fafb]"
+                          : homeWon
+                            ? "font-medium text-slate-400"
+                            : "font-bold text-[#f9fafb]"
+                    }`}
+                  >
+                    {awayIsMine && (
+                      <Shield className="h-3.5 w-3.5 shrink-0 fill-[#f59e0b]/25 text-[#f59e0b]" />
+                    )}
+                    <span className="truncate">{match.awayTeam.name}</span>
+                  </Link>
+
+                  {hasScore && (
+                    <span
+                      className={`inline-flex h-6 min-w-7 shrink-0 items-center justify-center rounded-lg px-1.5 text-xs font-black tabular-nums ${
+                        awayWon
+                          ? "bg-[#3b82f6] text-white"
+                          : "bg-[#1f2937] text-slate-300"
+                      }`}
+                    >
+                      {match.awaySets}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Parziali set */}
+              {match.setScores.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                  {match.setScores.map((s, idx) => (
+                    <span
+                      key={`${match.id}-s-${idx}`}
+                      className="rounded-md border border-[#1f2937] bg-[#090d16] px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-slate-300"
+                    >
+                      {s}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Metadati Girone + Palestra/Città */}
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 text-[11px] text-slate-400">
+            {showGroupMeta && (
+              <Link
+                href={`/gironi/${match.groupId}`}
+                className="truncate font-semibold text-slate-300 transition-colors hover:text-[#60a5fa] hover:underline"
+              >
+                {match.category} · {match.groupName}
+                {match.territory ? ` · ${match.territory}` : ""}
+              </Link>
             )}
-            {isFinished && (
-              <span className="mt-0.5 text-[9px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400">
-                FINALE
-              </span>
+            {match.venue && !match.isBye && (
+              <div className="flex min-w-0 items-center gap-1">
+                <VenueSheetPopover venue={match.venue} />
+                {venueLocation && (
+                  <span className="hidden truncate text-[11px] text-slate-500 sm:inline">
+                    {venueLocation}
+                  </span>
+                )}
+              </div>
             )}
           </div>
+        </div>
 
-          {/* Squadre + Box Punteggio */}
-          <div className="min-w-0 flex-1 space-y-1">
-            {/* Casa */}
-            <div className="group/team flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5">
+        {/* Colonna 3: Badge Circuito + Genere + Menu Rapido (...) */}
+        <div
+          ref={menuRef}
+          className="relative flex shrink-0 flex-col items-end justify-between gap-2"
+        >
+          <div className="flex flex-col items-end gap-1 sm:flex-row sm:items-center">
+            <OrgBadge code={match.organizationCode} />
+            <GenderBadge gender={match.gender} />
+          </div>
+
+          <div className="flex items-center gap-1">
+            {(match.status === "POSTPONED" || match.status === "LIVE") && (
+              <MatchStatusPill status={match.status} isBye={false} />
+            )}
+            <button
+              type="button"
+              onClick={() => setMenuOpen((prev) => !prev)}
+              aria-label="Azioni rapide partita"
+              title="Azioni rapide"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[#1f2937] bg-[#090d16] text-slate-300 transition-colors hover:border-[#3b82f6] hover:text-white"
+            >
+              <MoreVertical className="h-4 w-4" />
+            </button>
+          </div>
+
+          {menuOpen && (
+            <div
+              role="menu"
+              className="absolute right-0 top-full z-40 mt-1.5 w-60 overflow-hidden rounded-2xl border border-[#1f2937] bg-[#0b101b] p-1.5 shadow-2xl"
+            >
+              {!match.isBye && match.matchDate && (
+                <>
+                  <a
+                    href={`/api/calendar/match/${match.id}.ics`}
+                    onClick={() => setMenuOpen(false)}
+                    className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-200 transition-colors hover:bg-[#111827] hover:text-white"
+                  >
+                    <Download className="h-3.5 w-3.5 text-[#3b82f6]" />
+                    <span>Scarica calendario (.ics)</span>
+                  </a>
+                  {gcalUrl && (
+                    <a
+                      href={gcalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setMenuOpen(false)}
+                      className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-200 transition-colors hover:bg-[#111827] hover:text-white"
+                    >
+                      <CalendarPlus className="h-3.5 w-3.5 text-[#3b82f6]" />
+                      <span>Google Calendar</span>
+                    </a>
+                  )}
+                </>
+              )}
+
+              {venueUrls && (
+                <a
+                  href={venueUrls.googleMaps}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setMenuOpen(false)}
+                  className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-200 transition-colors hover:bg-[#111827] hover:text-white"
+                >
+                  <MapPin className="h-3.5 w-3.5 text-[#60a5fa]" />
+                  <span>Apri palestra su Google Maps</span>
+                </a>
+              )}
+
+              <button
+                type="button"
+                onClick={handleShare}
+                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-semibold text-slate-200 transition-colors hover:bg-[#111827] hover:text-white"
+              >
+                {copied ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-[#3b82f6]" />
+                    <span>Riepilogo copiato!</span>
+                  </>
+                ) : (
+                  <>
+                    <Share2 className="h-3.5 w-3.5 text-slate-400" />
+                    <span>Condividi / Copia</span>
+                  </>
+                )}
+              </button>
+
+              <a
+                href={buildWhatsAppMatchUrl(match)}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setMenuOpen(false)}
+                className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-200 transition-colors hover:bg-[#111827] hover:text-white"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-slate-400" />
+                <span>Invia su WhatsApp</span>
+              </a>
+
+              <div className="my-1 border-t border-[#1f2937]" />
+
+              <button
+                type="button"
+                onClick={() =>
+                  handleSetMyTeam(match.homeTeam.id, match.homeTeam.name)
+                }
+                className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-bold text-[#fbbf24] transition-colors hover:bg-[#f59e0b]/15"
+              >
+                <Shield
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    homeIsMine ? "fill-[#f59e0b]" : ""
+                  }`}
+                />
+                <span className="truncate">
+                  {homeIsMine
+                    ? `Rimuovi "${match.homeTeam.name}"`
+                    : `Mia squadra: ${match.homeTeam.name}`}
+                </span>
+              </button>
+
+              {match.awayTeam && (
                 <button
                   type="button"
                   onClick={() =>
-                    handleToggleTeam(match.homeTeam.id, match.homeTeam.name)
+                    handleSetMyTeam(match.awayTeam!.id, match.awayTeam!.name)
                   }
-                  aria-label={`Segui ${match.homeTeam.name}`}
-                  className={`shrink-0 transition-opacity ${
-                    homeFav
-                      ? "opacity-100 text-orange-500"
-                      : "opacity-30 text-slate-400 group-hover/team:opacity-80 hover:!opacity-100 hover:text-orange-500 dark:text-slate-500"
-                  }`}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-bold text-[#fbbf24] transition-colors hover:bg-[#f59e0b]/15"
                 >
-                  <Star
-                    className={`h-3.5 w-3.5 ${
-                      homeFav ? "fill-orange-500 text-orange-500" : ""
+                  <Shield
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      awayIsMine ? "fill-[#f59e0b]" : ""
                     }`}
                   />
-                </button>
-                <TeamAvatar name={match.homeTeam.name} size="xs" />
-                <Link
-                  href={`/squadre/${match.homeTeam.id}`}
-                  className={`truncate text-[13px] leading-tight transition-colors hover:text-blue-700 dark:hover:text-blue-400 ${
-                    homeWon
-                      ? "font-bold text-slate-900 dark:text-slate-100"
-                      : awayWon
-                        ? "font-medium text-slate-500 dark:text-slate-400"
-                        : "font-semibold text-slate-900 dark:text-slate-100"
-                  }`}
-                >
-                  {match.homeTeam.name}
-                </Link>
-              </div>
-
-              <span
-                className={`inline-flex h-6 min-w-7 shrink-0 items-center justify-center rounded-md px-1.5 text-xs font-extrabold tabular-nums ${
-                  homeWon
-                    ? "bg-blue-700 text-white dark:bg-blue-500 dark:text-white"
-                    : hasScore
-                      ? "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-                      : "bg-slate-100 text-slate-400 dark:bg-slate-950 dark:text-slate-500"
-                }`}
-              >
-                {match.homeSets !== null ? match.homeSets : "–"}
-              </span>
-            </div>
-
-            {/* Ospite */}
-            {match.awayTeam && (
-              <div className="group/team flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleToggleTeam(match.awayTeam!.id, match.awayTeam!.name)
-                    }
-                    aria-label={`Segui ${match.awayTeam.name}`}
-                    className={`shrink-0 transition-opacity ${
-                      awayFav
-                        ? "opacity-100 text-orange-500"
-                        : "opacity-30 text-slate-400 group-hover/team:opacity-80 hover:!opacity-100 hover:text-orange-500 dark:text-slate-500"
-                    }`}
-                  >
-                    <Star
-                      className={`h-3.5 w-3.5 ${
-                        awayFav ? "fill-orange-500 text-orange-500" : ""
-                      }`}
-                    />
-                  </button>
-                  <TeamAvatar name={match.awayTeam.name} size="xs" />
-                  <Link
-                    href={`/squadre/${match.awayTeam.id}`}
-                    className={`truncate text-[13px] leading-tight transition-colors hover:text-blue-700 dark:hover:text-blue-400 ${
-                      awayWon
-                        ? "font-bold text-slate-900 dark:text-slate-100"
-                        : homeWon
-                          ? "font-medium text-slate-500 dark:text-slate-400"
-                          : "font-semibold text-slate-900 dark:text-slate-100"
-                    }`}
-                  >
-                    {match.awayTeam.name}
-                  </Link>
-                </div>
-
-                <span
-                  className={`inline-flex h-6 min-w-7 shrink-0 items-center justify-center rounded-md px-1.5 text-xs font-extrabold tabular-nums ${
-                    awayWon
-                      ? "bg-blue-700 text-white dark:bg-blue-500 dark:text-white"
-                      : hasScore
-                        ? "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-                        : "bg-slate-100 text-slate-400 dark:bg-slate-950 dark:text-slate-500"
-                  }`}
-                >
-                  {match.awaySets !== null ? match.awaySets : "–"}
-                </span>
-              </div>
-            )}
-
-            {/* Parziali set */}
-            {match.setScores.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1 pl-5 pt-0.5">
-                {match.setScores.map((setScore, idx) => (
-                  <span
-                    key={`${match.id}-set-${idx}`}
-                    className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-                  >
-                    {setScore}
+                  <span className="truncate">
+                    {awayIsMine
+                      ? `Rimuovi "${match.awayTeam.name}"`
+                      : `Mia squadra: ${match.awayTeam.name}`}
                   </span>
-                ))}
-              </div>
-            )}
-          </div>
+                </button>
+              )}
+            </div>
+          )}
         </div>
-      )}
-
-      {/* Footer ultra-pulito: Palestra (Bottom Sheet / Popover) + Icone compatte Calendario & Condividi */}
-      {!match.isBye && (
-        <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-100 pt-2 dark:border-slate-800">
-          <div className="min-w-0 flex-1">
-            {match.venue ? (
-              <VenueSheetPopover venue={match.venue} />
-            ) : (
-              <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                Palestra da definire
-              </span>
-            )}
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1.5">
-            <CalendarActionButton match={match} />
-            <ShareActionButton match={match} />
-          </div>
-        </div>
-      )}
+      </div>
     </article>
   );
 }
