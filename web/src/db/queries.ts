@@ -1,0 +1,1317 @@
+import { getDbClient, getDbInfo, type DbDialect } from "./client";
+import type {
+  GenderType,
+  GroupDetailDto,
+  GroupSummaryDto,
+  MapVenueDto,
+  MapVenueMatchDto,
+  MapVenuesResponseDto,
+  MatchCountsDto,
+  MatchDto,
+  MatchFilterOptionsDto,
+  MatchesResponseDto,
+  MatchStatusType,
+  NotificationEventDto,
+  RoundMatchesDto,
+  SearchResultDto,
+  StandingDto,
+  TeamDetailDto,
+  VenueDto,
+} from "@/lib/types";
+
+function toBool(value: unknown): boolean {
+  return value === true || value === 1 || value === "1";
+}
+
+function toNum(value: unknown): number {
+  if (typeof value === "number") return value;
+  return Number(value ?? 0);
+}
+
+function toNullableNum(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isNaN(n) ? null : n;
+}
+
+function toIsoString(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (value instanceof Date) return value.toISOString();
+  const raw = String(value).trim();
+  if (!raw) return null;
+  // SQLite / SQLAlchemy format: "2026-12-14 19:00:00.000000" -> ISO UTC
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(raw)) {
+    return raw.replace(" ", "T") + "Z";
+  }
+  const parsed = new Date(raw);
+  return Number.isNaN(parsed.getTime()) ? raw : parsed.toISOString();
+}
+
+function parseJsonArray(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(String);
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function parseJsonObject(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+const MATCH_SELECT = `
+  SELECT
+    m.id,
+    m.group_id,
+    g.name AS group_name,
+    c.name AS competition_name,
+    c.category,
+    c.gender,
+    o.code AS organization_code,
+    o.name AS organization_name,
+    o.territory,
+    m.round_number,
+    m.round_label,
+    m.match_number,
+    m.match_date,
+    m.home_team_id,
+    ht.name AS home_team_name,
+    ht.club_name AS home_club_name,
+    m.away_team_id,
+    at.name AS away_team_name,
+    at.club_name AS away_club_name,
+    m.venue_id,
+    v.name AS venue_name,
+    v.address AS venue_address,
+    v.city AS venue_city,
+    v.province AS venue_province,
+    v.lat AS venue_lat,
+    v.lng AS venue_lng,
+    m.is_bye,
+    m.status,
+    m.home_sets,
+    m.away_sets,
+    m.set_scores,
+    m.source_match_id,
+    m.updated_at
+  FROM matches m
+  JOIN groups g ON g.id = m.group_id
+  JOIN competitions c ON c.id = g.competition_id
+  JOIN organizations o ON o.id = c.organization_id
+  JOIN seasons s ON s.id = c.season_id
+  JOIN teams ht ON ht.id = m.home_team_id
+  LEFT JOIN teams at ON at.id = m.away_team_id
+  LEFT JOIN venues v ON v.id = m.venue_id
+`;
+
+function mapMatchRow(row: Record<string, unknown>): MatchDto {
+  const venueId = toNullableNum(row.venue_id);
+  const awayTeamId = toNullableNum(row.away_team_id);
+
+  return {
+    id: toNum(row.id),
+    groupId: toNum(row.group_id),
+    groupName: String(row.group_name),
+    competitionName: String(row.competition_name),
+    category: String(row.category),
+    gender: String(row.gender) as GenderType,
+    organizationCode: String(row.organization_code),
+    organizationName: String(row.organization_name),
+    territory: String(row.territory),
+    roundNumber: toNullableNum(row.round_number),
+    roundLabel: row.round_label ? String(row.round_label) : null,
+    matchNumber: row.match_number ? String(row.match_number) : null,
+    matchDate: toIsoString(row.match_date),
+    homeTeam: {
+      id: toNum(row.home_team_id),
+      name: String(row.home_team_name),
+      clubName: row.home_club_name ? String(row.home_club_name) : null,
+    },
+    awayTeam:
+      awayTeamId !== null && row.away_team_name
+        ? {
+            id: awayTeamId,
+            name: String(row.away_team_name),
+            clubName: row.away_club_name ? String(row.away_club_name) : null,
+          }
+        : null,
+    venue:
+      venueId !== null && row.venue_name
+        ? {
+            id: venueId,
+            name: String(row.venue_name),
+            address: row.venue_address ? String(row.venue_address) : null,
+            city: row.venue_city ? String(row.venue_city) : null,
+            province: row.venue_province ? String(row.venue_province) : null,
+            lat: toNullableNum(row.venue_lat),
+            lng: toNullableNum(row.venue_lng),
+          }
+        : null,
+    isBye: toBool(row.is_bye),
+    status: String(row.status) as MatchStatusType,
+    homeSets: toNullableNum(row.home_sets),
+    awaySets: toNullableNum(row.away_sets),
+    setScores: parseJsonArray(row.set_scores),
+    sourceMatchId: String(row.source_match_id),
+    updatedAt: toIsoString(row.updated_at) ?? new Date().toISOString(),
+  };
+}
+
+function mapStandingRow(row: Record<string, unknown>): StandingDto {
+  return {
+    id: toNum(row.id),
+    groupId: toNum(row.group_id),
+    teamId: toNum(row.team_id),
+    teamName: String(row.team_name),
+    clubName: row.club_name ? String(row.club_name) : null,
+    rank: toNum(row.rank),
+    points: toNum(row.points),
+    played: toNum(row.played),
+    won: toNum(row.won),
+    lost: toNum(row.lost),
+    setsWon: toNum(row.sets_won),
+    setsLost: toNum(row.sets_lost),
+    pointsWon: toNum(row.points_won),
+    pointsLost: toNum(row.points_lost),
+    penaltyPoints: toNum(row.penalty_points),
+  };
+}
+
+function mapGroupRow(row: Record<string, unknown>): GroupSummaryDto {
+  return {
+    id: toNum(row.id),
+    name: String(row.name),
+    competitionId: toNum(row.competition_id),
+    competitionName: String(row.competition_name),
+    category: String(row.category),
+    gender: String(row.gender) as GenderType,
+    organizationId: toNum(row.organization_id),
+    organizationCode: String(row.organization_code),
+    organizationName: String(row.organization_name),
+    territory: String(row.territory),
+    seasonLabel: String(row.season_label),
+    sourceUrl: String(row.source_url),
+    lastScrapedAt: toIsoString(row.last_scraped_at),
+    matchesCount: toNum(row.matches_count),
+    teamsCount: toNum(row.teams_count),
+  };
+}
+
+function romeDateKey(date: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Rome",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+function getNextWeekendRange(): { startKey: string; endKey: string } {
+  const now = new Date();
+  const weekdayStr = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Europe/Rome",
+    weekday: "short",
+  }).format(now);
+  const map: Record<string, number> = {
+    Sun: 0,
+    Mon: 1,
+    Tue: 2,
+    Wed: 3,
+    Thu: 4,
+    Fri: 5,
+    Sat: 6,
+  };
+  const dow = map[weekdayStr] ?? now.getDay();
+  // Se oggi è sabato o domenica, considera questo weekend (da ven a lun); altrimenti prossimo sab-dom
+  const daysToFri = dow === 0 ? -2 : dow === 6 ? -1 : 5 - dow;
+  const start = new Date(now.getTime() + daysToFri * 86400_000);
+  const end = new Date(start.getTime() + 3 * 86400_000);
+  return { startKey: romeDateKey(start), endKey: romeDateKey(end) };
+}
+
+function matchesTimeBucket(match: MatchDto, statusFilter?: string): boolean {
+  if (!statusFilter || statusFilter === "all") return true;
+  if (statusFilter === "today") {
+    if (!match.matchDate) return false;
+    return romeDateKey(new Date(match.matchDate)) === romeDateKey(new Date());
+  }
+  if (statusFilter === "weekend") {
+    if (!match.matchDate) return false;
+    const { startKey, endKey } = getNextWeekendRange();
+    const key = romeDateKey(new Date(match.matchDate));
+    return key >= startKey && key <= endKey;
+  }
+  if (statusFilter === "recent") {
+    return match.status === "FINISHED";
+  }
+  if (statusFilter === "upcoming") {
+    return match.status === "SCHEDULED" || match.status === "LIVE";
+  }
+  if (statusFilter === "postponed_tbd") {
+    return (
+      match.status === "POSTPONED" ||
+      match.status === "TBD" ||
+      match.isBye
+    );
+  }
+  return match.status === statusFilter.toUpperCase();
+}
+
+export async function getHealthStats(): Promise<{
+  dialect: DbDialect;
+  dbReady: boolean;
+  location: string;
+  counts: { groups: number; matches: number; teams: number; venues: number };
+}> {
+  const info = getDbInfo();
+  if (!info.ready) {
+    return {
+      dialect: info.dialect,
+      dbReady: false,
+      location: info.location,
+      counts: { groups: 0, matches: 0, teams: 0, venues: 0 },
+    };
+  }
+  try {
+    const db = await getDbClient();
+    const rows = await db.query<Record<string, unknown>>(`
+      SELECT
+        (SELECT COUNT(*) FROM groups) AS groups_count,
+        (SELECT COUNT(*) FROM matches) AS matches_count,
+        (SELECT COUNT(*) FROM teams) AS teams_count,
+        (SELECT COUNT(*) FROM venues) AS venues_count
+    `);
+    const r = rows[0] ?? {};
+    return {
+      dialect: db.dialect,
+      dbReady: true,
+      location: info.location,
+      counts: {
+        groups: toNum(r.groups_count),
+        matches: toNum(r.matches_count),
+        teams: toNum(r.teams_count),
+        venues: toNum(r.venues_count),
+      },
+    };
+  } catch {
+    return {
+      dialect: info.dialect,
+      dbReady: false,
+      location: info.location,
+      counts: { groups: 0, matches: 0, teams: 0, venues: 0 },
+    };
+  }
+}
+
+const DEFAULT_FEDERATIONS: { code: string; name: string }[] = [
+  { code: "CSI", name: "Comitato di Modena" },
+  { code: "FIPAV", name: "Federazione Italiana Pallavolo" },
+  { code: "LEGAVOLLEY", name: "Lega Pallavolo Serie A" },
+];
+
+export async function getMatchFilterOptions(): Promise<MatchFilterOptionsDto> {
+  const db = await getDbClient();
+  const [orgs, comps] = await Promise.all([
+    db.query<Record<string, unknown>>(
+      `SELECT DISTINCT code, name, territory FROM organizations ORDER BY code, name`
+    ),
+    db.query<Record<string, unknown>>(
+      `
+      SELECT DISTINCT o.code AS organization_code, c.category, c.gender
+      FROM competitions c
+      JOIN organizations o ON o.id = c.organization_id
+      ORDER BY o.code, c.category
+      `
+    ),
+  ]);
+
+  const orgMap = new Map<string, string>(
+    DEFAULT_FEDERATIONS.map((f) => [f.code, f.name])
+  );
+  const territorySet = new Set<string>();
+  for (const row of orgs) {
+    const code = String(row.code).toUpperCase();
+    if (!orgMap.has(code)) {
+      orgMap.set(code, String(row.name));
+    }
+    territorySet.add(String(row.territory));
+  }
+
+  const categorySet = new Set<string>();
+  const categoriesByOrgMap = new Map<string, Set<string>>();
+  const genderSet = new Set<GenderType>();
+  for (const row of comps) {
+    const orgCode = String(row.organization_code).toUpperCase();
+    const cat = String(row.category);
+    categorySet.add(cat);
+    if (!categoriesByOrgMap.has(orgCode)) {
+      categoriesByOrgMap.set(orgCode, new Set());
+    }
+    categoriesByOrgMap.get(orgCode)!.add(cat);
+    genderSet.add(String(row.gender) as GenderType);
+  }
+
+  const categoriesByOrg: Record<string, string[]> = {};
+  for (const [orgCode, set] of categoriesByOrgMap.entries()) {
+    categoriesByOrg[orgCode] = Array.from(set).sort((a, b) =>
+      a.localeCompare(b, "it")
+    );
+  }
+
+  return {
+    organizations: Array.from(orgMap.entries()).map(([code, name]) => ({
+      code,
+      name,
+    })),
+    categories: Array.from(categorySet).sort((a, b) => a.localeCompare(b, "it")),
+    categoriesByOrg,
+    territories: Array.from(territorySet).sort((a, b) =>
+      a.localeCompare(b, "it")
+    ),
+    genders: Array.from(genderSet),
+  };
+}
+
+export interface MatchQueryFilters {
+  org?: string;
+  category?: string;
+  gender?: string;
+  territory?: string;
+  status?: string;
+  groupIds?: number[];
+  teamIds?: number[];
+  q?: string;
+  limit?: number;
+}
+
+export async function listMatches(
+  filters: MatchQueryFilters = {}
+): Promise<MatchesResponseDto> {
+  const db = await getDbClient();
+  const clauses: string[] = ["s.is_active = $1"];
+  const params: unknown[] = [true];
+
+  const pushParam = (val: unknown): string => {
+    params.push(val);
+    return `$${params.length}`;
+  };
+
+  if (filters.org) {
+    clauses.push(`UPPER(o.code) = UPPER(${pushParam(filters.org)})`);
+  }
+  if (filters.category) {
+    clauses.push(`LOWER(c.category) = LOWER(${pushParam(filters.category)})`);
+  }
+  if (filters.gender) {
+    clauses.push(`UPPER(c.gender) = UPPER(${pushParam(filters.gender)})`);
+  }
+  if (filters.territory) {
+    clauses.push(`LOWER(o.territory) = LOWER(${pushParam(filters.territory)})`);
+  }
+
+  const orFavoriteParts: string[] = [];
+  if (filters.groupIds && filters.groupIds.length > 0) {
+    const placeholders = filters.groupIds.map((id) => pushParam(id)).join(", ");
+    orFavoriteParts.push(`m.group_id IN (${placeholders})`);
+  }
+  if (filters.teamIds && filters.teamIds.length > 0) {
+    const placeholders = filters.teamIds.map((id) => pushParam(id)).join(", ");
+    orFavoriteParts.push(
+      `(m.home_team_id IN (${placeholders}) OR m.away_team_id IN (${placeholders}))`
+    );
+  }
+  if (orFavoriteParts.length > 0) {
+    clauses.push(`(${orFavoriteParts.join(" OR ")})`);
+  }
+
+  if (filters.q && filters.q.trim()) {
+    const like = pushParam(`%${filters.q.trim().toLowerCase()}%`);
+    clauses.push(`(
+      LOWER(ht.name) LIKE ${like}
+      OR LOWER(COALESCE(at.name, '')) LIKE ${like}
+      OR LOWER(g.name) LIKE ${like}
+      OR LOWER(c.name) LIKE ${like}
+      OR LOWER(COALESCE(v.name, '')) LIKE ${like}
+      OR LOWER(o.name) LIKE ${like}
+    )`);
+  }
+
+  const sql = `
+    ${MATCH_SELECT}
+    WHERE ${clauses.join(" AND ")}
+    ORDER BY
+      CASE WHEN m.status = 'LIVE' THEN 0 WHEN m.match_date IS NULL THEN 2 ELSE 1 END ASC,
+      m.match_date ASC,
+      m.round_number ASC,
+      m.id ASC
+  `;
+
+  const [rows, filterOptions] = await Promise.all([
+    db.query<Record<string, unknown>>(sql, params),
+    getMatchFilterOptions(),
+  ]);
+
+  const allMapped = rows.map(mapMatchRow);
+
+  const counts: MatchCountsDto = {
+    all: allMapped.length,
+    today: 0,
+    upcoming: 0,
+    recent: 0,
+    postponedTbd: 0,
+    weekend: 0,
+  };
+  const todayKey = romeDateKey(new Date());
+  const { startKey: wkStart, endKey: wkEnd } = getNextWeekendRange();
+
+  for (const m of allMapped) {
+    if (m.matchDate) {
+      const mKey = romeDateKey(new Date(m.matchDate));
+      if (mKey === todayKey) counts.today++;
+      if (mKey >= wkStart && mKey <= wkEnd) counts.weekend++;
+    }
+    if (m.status === "SCHEDULED" || m.status === "LIVE") {
+      counts.upcoming++;
+    } else if (m.status === "FINISHED") {
+      counts.recent++;
+    } else if (m.status === "POSTPONED" || m.status === "TBD" || m.isBye) {
+      counts.postponedTbd++;
+    }
+  }
+
+  const filtered = allMapped.filter((m) => matchesTimeBucket(m, filters.status));
+  const statusKey = (filters.status || "all").toLowerCase();
+  const timeOf = (m: MatchDto, fallback: number): number => {
+    if (!m.matchDate) return fallback;
+    const t = new Date(m.matchDate).getTime();
+    return Number.isNaN(t) ? fallback : t;
+  };
+  const statusRank = (m: MatchDto): number => {
+    if (m.status === "LIVE") return 0;
+    if (m.status === "SCHEDULED") return 1;
+    if (m.status === "FINISHED") return 2;
+    return 3;
+  };
+
+  const ordered = [...filtered].sort((a, b) => {
+    if (statusKey === "recent") {
+      const ta = timeOf(a, Number.NEGATIVE_INFINITY);
+      const tb = timeOf(b, Number.NEGATIVE_INFINITY);
+      if (tb !== ta) return tb - ta;
+      return b.id - a.id;
+    }
+    if (statusKey === "all") {
+      const ra = statusRank(a);
+      const rb = statusRank(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 2) {
+        const ta = timeOf(a, Number.NEGATIVE_INFINITY);
+        const tb = timeOf(b, Number.NEGATIVE_INFINITY);
+        if (tb !== ta) return tb - ta;
+        return b.id - a.id;
+      }
+      const ta = timeOf(a, Number.POSITIVE_INFINITY);
+      const tb = timeOf(b, Number.POSITIVE_INFINITY);
+      if (ta !== tb) return ta - tb;
+      return a.id - b.id;
+    }
+    const la = a.status === "LIVE" ? 0 : 1;
+    const lb = b.status === "LIVE" ? 0 : 1;
+    if (la !== lb) return la - lb;
+    const ta = timeOf(a, Number.POSITIVE_INFINITY);
+    const tb = timeOf(b, Number.POSITIVE_INFINITY);
+    if (ta !== tb) return ta - tb;
+    return a.id - b.id;
+  });
+
+  const limit = filters.limit && filters.limit > 0 ? filters.limit : 100;
+
+  return {
+    matches: ordered.slice(0, limit),
+    total: ordered.length,
+    counts,
+    filterOptions,
+  };
+}
+
+export async function listGroups(filters: {
+  org?: string;
+  gender?: string;
+  territory?: string;
+  q?: string;
+} = {}): Promise<GroupSummaryDto[]> {
+  const db = await getDbClient();
+  const clauses: string[] = ["s.is_active = $1"];
+  const params: unknown[] = [true];
+
+  const pushParam = (val: unknown): string => {
+    params.push(val);
+    return `$${params.length}`;
+  };
+
+  if (filters.org) {
+    clauses.push(`UPPER(o.code) = UPPER(${pushParam(filters.org)})`);
+  }
+  if (filters.gender) {
+    clauses.push(`UPPER(c.gender) = UPPER(${pushParam(filters.gender)})`);
+  }
+  if (filters.territory) {
+    clauses.push(`LOWER(o.territory) = LOWER(${pushParam(filters.territory)})`);
+  }
+  if (filters.q && filters.q.trim()) {
+    const like = pushParam(`%${filters.q.trim().toLowerCase()}%`);
+    clauses.push(`(
+      LOWER(g.name) LIKE ${like}
+      OR LOWER(c.name) LIKE ${like}
+      OR LOWER(c.category) LIKE ${like}
+      OR LOWER(o.name) LIKE ${like}
+    )`);
+  }
+
+  const rows = await db.query<Record<string, unknown>>(
+    `
+    SELECT
+      g.id,
+      g.name,
+      g.source_url,
+      g.last_scraped_at,
+      c.id AS competition_id,
+      c.name AS competition_name,
+      c.category,
+      c.gender,
+      o.id AS organization_id,
+      o.code AS organization_code,
+      o.name AS organization_name,
+      o.territory,
+      s.label AS season_label,
+      (SELECT COUNT(*) FROM matches m WHERE m.group_id = g.id) AS matches_count,
+      (SELECT COUNT(*) FROM standings st WHERE st.group_id = g.id) AS teams_count
+    FROM groups g
+    JOIN competitions c ON c.id = g.competition_id
+    JOIN organizations o ON o.id = c.organization_id
+    JOIN seasons s ON s.id = c.season_id
+    WHERE ${clauses.join(" AND ")}
+    ORDER BY o.code ASC, c.name ASC, g.name ASC
+    `,
+    params
+  );
+
+  return rows.map(mapGroupRow);
+}
+
+function inferPhaseOrder(roundLabel: string): number {
+  const lower = roundLabel.toLowerCase();
+  if (lower.includes("andata")) return 0;
+  if (lower.includes("ritorno")) return 1;
+  if (lower.includes("playoff") || lower.includes("finale")) return 2;
+  return 0;
+}
+
+function groupMatchesByRound(matches: MatchDto[]): RoundMatchesDto[] {
+  const buckets = new Map<
+    string,
+    RoundMatchesDto & { earliestTs: number; phaseOrder: number }
+  >();
+
+  for (const match of matches) {
+    const key =
+      match.roundLabel ||
+      (match.roundNumber ? `Giornata ${match.roundNumber}` : "Calendario");
+    const ts = match.matchDate
+      ? new Date(match.matchDate).getTime()
+      : Number.POSITIVE_INFINITY;
+    const validTs = Number.isNaN(ts) ? Number.POSITIVE_INFINITY : ts;
+
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        roundKey: key,
+        roundLabel: key,
+        roundNumber: match.roundNumber,
+        matches: [],
+        earliestTs: validTs,
+        phaseOrder: inferPhaseOrder(key),
+      };
+      buckets.set(key, bucket);
+    } else if (validTs < bucket.earliestTs) {
+      bucket.earliestTs = validTs;
+    }
+    bucket.matches.push(match);
+  }
+
+  const ordered = Array.from(buckets.values()).sort((a, b) => {
+    if (a.earliestTs !== b.earliestTs) {
+      return a.earliestTs - b.earliestTs;
+    }
+    if (a.phaseOrder !== b.phaseOrder) {
+      return a.phaseOrder - b.phaseOrder;
+    }
+    return (a.roundNumber ?? 999) - (b.roundNumber ?? 999);
+  });
+
+  return ordered.map(({ roundKey, roundLabel, roundNumber, matches: roundMatches }) => ({
+    roundKey,
+    roundLabel,
+    roundNumber,
+    matches: roundMatches,
+  }));
+}
+
+function quotient(num: number, den: number): number {
+  if (den === 0) return num > 0 ? Number.POSITIVE_INFINITY : 0;
+  return num / den;
+}
+
+function sortStandingsOfficial(rows: StandingDto[]): StandingDto[] {
+  const sorted = [...rows].sort((a, b) => {
+    if (b.points !== a.points) return b.points - a.points;
+    if (b.won !== a.won) return b.won - a.won;
+    const qsDiff = quotient(b.setsWon, b.setsLost) - quotient(a.setsWon, a.setsLost);
+    if (qsDiff !== 0) return qsDiff;
+    const qpDiff =
+      quotient(b.pointsWon, b.pointsLost) - quotient(a.pointsWon, a.pointsLost);
+    if (qpDiff !== 0) return qpDiff;
+    return a.teamName.localeCompare(b.teamName, "it");
+  });
+  return sorted.map((row, idx) => ({ ...row, rank: idx + 1 }));
+}
+
+export async function getGroupDetail(groupId: number): Promise<GroupDetailDto | null> {
+  const db = await getDbClient();
+  const groupRows = await db.query<Record<string, unknown>>(
+    `
+    SELECT
+      g.id,
+      g.name,
+      g.source_url,
+      g.last_scraped_at,
+      c.id AS competition_id,
+      c.name AS competition_name,
+      c.category,
+      c.gender,
+      o.id AS organization_id,
+      o.code AS organization_code,
+      o.name AS organization_name,
+      o.territory,
+      s.label AS season_label,
+      (SELECT COUNT(*) FROM matches m WHERE m.group_id = g.id) AS matches_count,
+      (SELECT COUNT(*) FROM standings st WHERE st.group_id = g.id) AS teams_count
+    FROM groups g
+    JOIN competitions c ON c.id = g.competition_id
+    JOIN organizations o ON o.id = c.organization_id
+    JOIN seasons s ON s.id = c.season_id
+    WHERE g.id = $1
+    LIMIT 1
+    `,
+    [groupId]
+  );
+
+  if (groupRows.length === 0) return null;
+
+  const [standingRows, matchRows] = await Promise.all([
+    db.query<Record<string, unknown>>(
+      `
+      SELECT st.*, t.name AS team_name, t.club_name
+      FROM standings st
+      JOIN teams t ON t.id = st.team_id
+      WHERE st.group_id = $1
+      ORDER BY st.rank ASC, st.points DESC, st.sets_won DESC
+      `,
+      [groupId]
+    ),
+    db.query<Record<string, unknown>>(
+      `
+      ${MATCH_SELECT}
+      WHERE m.group_id = $1
+      ORDER BY
+        CASE WHEN m.match_date IS NULL THEN 1 ELSE 0 END ASC,
+        m.match_date ASC,
+        m.id ASC
+      `,
+      [groupId]
+    ),
+  ]);
+
+  const matches = matchRows.map(mapMatchRow);
+  return {
+    group: mapGroupRow(groupRows[0]),
+    standings: sortStandingsOfficial(standingRows.map(mapStandingRow)),
+    matches,
+    rounds: groupMatchesByRound(matches),
+  };
+}
+
+export async function getTeamDetail(teamId: number): Promise<TeamDetailDto | null> {
+  const db = await getDbClient();
+  const teamRows = await db.query<Record<string, unknown>>(
+    `
+    SELECT
+      t.id,
+      t.name,
+      t.club_name,
+      o.code AS organization_code,
+      o.name AS organization_name,
+      o.territory,
+      s.label AS season_label,
+      c.id AS competition_id,
+      c.name AS competition_name,
+      c.category,
+      c.gender,
+      (
+        SELECT m.group_id
+        FROM matches m
+        WHERE m.home_team_id = t.id OR m.away_team_id = t.id
+        LIMIT 1
+      ) AS group_id
+    FROM teams t
+    JOIN organizations o ON o.id = t.organization_id
+    JOIN seasons s ON s.id = t.season_id
+    JOIN competitions c ON c.id = t.competition_id
+    WHERE t.id = $1
+    LIMIT 1
+    `,
+    [teamId]
+  );
+
+  if (teamRows.length === 0) return null;
+  const t = teamRows[0];
+  let groupId = toNullableNum(t.group_id);
+  let groupName: string | null = null;
+
+  const [standingRows, matchRows] = await Promise.all([
+    db.query<Record<string, unknown>>(
+      `
+      SELECT st.*, t.name AS team_name, t.club_name, g.name AS group_name
+      FROM standings st
+      JOIN teams t ON t.id = st.team_id
+      JOIN groups g ON g.id = st.group_id
+      WHERE st.team_id = $1
+      LIMIT 1
+      `,
+      [teamId]
+    ),
+    db.query<Record<string, unknown>>(
+      `
+      ${MATCH_SELECT}
+      WHERE m.home_team_id = $1 OR m.away_team_id = $1
+      ORDER BY m.match_date ASC, COALESCE(m.round_number, 999) ASC, m.id ASC
+      `,
+      [teamId]
+    ),
+  ]);
+
+  if (standingRows.length > 0) {
+    groupId = toNum(standingRows[0].group_id);
+    groupName = String(standingRows[0].group_name);
+  } else if (matchRows.length > 0) {
+    groupId = toNum(matchRows[0].group_id);
+    groupName = String(matchRows[0].group_name);
+  }
+
+  return {
+    team: {
+      id: toNum(t.id),
+      name: String(t.name),
+      clubName: t.club_name ? String(t.club_name) : null,
+      organizationCode: String(t.organization_code),
+      organizationName: String(t.organization_name),
+      territory: String(t.territory),
+      seasonLabel: String(t.season_label),
+      competitionId: toNum(t.competition_id),
+      competitionName: String(t.competition_name),
+      category: String(t.category),
+      gender: String(t.gender) as GenderType,
+      groupId,
+      groupName,
+    },
+    standing: standingRows.length > 0 ? mapStandingRow(standingRows[0]) : null,
+    matches: matchRows.map(mapMatchRow),
+  };
+}
+
+export async function getMatchById(matchId: number): Promise<MatchDto | null> {
+  const db = await getDbClient();
+  const rows = await db.query<Record<string, unknown>>(
+    `${MATCH_SELECT} WHERE m.id = $1 LIMIT 1`,
+    [matchId]
+  );
+  if (rows.length === 0) return null;
+  return mapMatchRow(rows[0]);
+}
+
+export async function globalSearch(query: string): Promise<SearchResultDto> {
+  const q = query.trim();
+  if (!q) {
+    return {
+      query: "",
+      teams: [],
+      groups: [],
+      venues: [],
+      organizations: [],
+    };
+  }
+
+  const db = await getDbClient();
+  const like = `%${q.toLowerCase()}%`;
+
+  const [teamRows, groups, venueRows, orgRows] = await Promise.all([
+    db.query<Record<string, unknown>>(
+      `
+      SELECT
+        t.id,
+        t.name,
+        t.club_name,
+        c.name AS competition_name,
+        o.code AS organization_code,
+        (
+          SELECT g.id FROM groups g
+          JOIN matches m ON m.group_id = g.id
+          WHERE m.home_team_id = t.id OR m.away_team_id = t.id
+          LIMIT 1
+        ) AS group_id,
+        (
+          SELECT g.name FROM groups g
+          JOIN matches m ON m.group_id = g.id
+          WHERE m.home_team_id = t.id OR m.away_team_id = t.id
+          LIMIT 1
+        ) AS group_name
+      FROM teams t
+      JOIN competitions c ON c.id = t.competition_id
+      JOIN organizations o ON o.id = t.organization_id
+      WHERE LOWER(t.name) LIKE $1 OR LOWER(COALESCE(t.club_name, '')) LIKE $1
+      ORDER BY t.name ASC
+      LIMIT 20
+      `,
+      [like]
+    ),
+    listGroups({ q }),
+    db.query<Record<string, unknown>>(
+      `
+      SELECT id, name, address, city, province, lat, lng
+      FROM venues
+      WHERE LOWER(name) LIKE $1
+         OR LOWER(COALESCE(address, '')) LIKE $1
+         OR LOWER(COALESCE(city, '')) LIKE $1
+      ORDER BY name ASC
+      LIMIT 20
+      `,
+      [like]
+    ),
+    db.query<Record<string, unknown>>(
+      `
+      SELECT id, code, name, territory
+      FROM organizations
+      WHERE LOWER(name) LIKE $1 OR LOWER(code) LIKE $1 OR LOWER(territory) LIKE $1
+      ORDER BY code, name
+      LIMIT 15
+      `,
+      [like]
+    ),
+  ]);
+
+  const venues: VenueDto[] = venueRows.map((v) => ({
+    id: toNum(v.id),
+    name: String(v.name),
+    address: v.address ? String(v.address) : null,
+    city: v.city ? String(v.city) : null,
+    province: v.province ? String(v.province) : null,
+    lat: toNullableNum(v.lat),
+    lng: toNullableNum(v.lng),
+  }));
+
+  return {
+    query: q,
+    teams: teamRows.map((t) => ({
+      id: toNum(t.id),
+      name: String(t.name),
+      clubName: t.club_name ? String(t.club_name) : null,
+      competitionName: String(t.competition_name),
+      organizationCode: String(t.organization_code),
+      groupId: toNullableNum(t.group_id),
+      groupName: t.group_name ? String(t.group_name) : null,
+    })),
+    groups: groups.slice(0, 20),
+    venues,
+    organizations: orgRows.map((o) => ({
+      id: toNum(o.id),
+      code: String(o.code),
+      name: String(o.name),
+      territory: String(o.territory),
+    })),
+  };
+}
+
+function buildEventSummary(row: Record<string, unknown>): {
+  title: string;
+  subtitle: string;
+} {
+  const eventType = String(row.event_type);
+  const homeName = String(row.home_team_name);
+  const awayName = row.away_team_name ? String(row.away_team_name) : "Riposa";
+  const matchup = `${homeName} vs ${awayName}`;
+  const payload = parseJsonObject(row.payload);
+
+  if (eventType === "RESULT_PUBLISHED") {
+    const homeSets = toNullableNum(row.home_sets);
+    const awaySets = toNullableNum(row.away_sets);
+    const score =
+      homeSets !== null && awaySets !== null
+        ? `${homeSets}-${awaySets}`
+        : String(payload.new_score ?? "");
+    return {
+      title: `Risultato finale ${score}`.trim(),
+      subtitle: matchup,
+    };
+  }
+  if (eventType === "POSTPONED") {
+    return {
+      title: "Partita rinviata",
+      subtitle: matchup,
+    };
+  }
+  if (eventType === "TIME_CHANGED") {
+    return {
+      title: "Variazione data/orario",
+      subtitle: matchup,
+    };
+  }
+  if (eventType === "VENUE_CHANGED") {
+    return {
+      title: "Cambio palestra",
+      subtitle: matchup,
+    };
+  }
+  return {
+    title: "Aggiornamento gara",
+    subtitle: matchup,
+  };
+}
+
+export async function listNotifications(options: {
+  teamIds?: number[];
+  groupIds?: number[];
+  limit?: number;
+} = {}): Promise<NotificationEventDto[]> {
+  const db = await getDbClient();
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+
+  const pushParam = (val: unknown): string => {
+    params.push(val);
+    return `$${params.length}`;
+  };
+
+  const favFilters: string[] = [];
+  if (options.teamIds && options.teamIds.length > 0) {
+    const placeholders = options.teamIds.map((id) => pushParam(id)).join(", ");
+    favFilters.push(
+      `(m.home_team_id IN (${placeholders}) OR m.away_team_id IN (${placeholders}))`
+    );
+  }
+  if (options.groupIds && options.groupIds.length > 0) {
+    const placeholders = options.groupIds.map((id) => pushParam(id)).join(", ");
+    favFilters.push(`m.group_id IN (${placeholders})`);
+  }
+  if (favFilters.length > 0) {
+    clauses.push(`(${favFilters.join(" OR ")})`);
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const limit = options.limit && options.limit > 0 ? options.limit : 25;
+  const limitParam = pushParam(limit);
+
+  const rows = await db.query<Record<string, unknown>>(
+    `
+    SELECT
+      me.id,
+      me.match_id,
+      me.event_type,
+      me.payload,
+      me.created_at,
+      m.group_id,
+      m.home_team_id,
+      m.away_team_id,
+      m.home_sets,
+      m.away_sets,
+      ht.name AS home_team_name,
+      at.name AS away_team_name,
+      g.name AS group_name,
+      o.code AS organization_code
+    FROM match_events me
+    JOIN matches m ON m.id = me.match_id
+    JOIN teams ht ON ht.id = m.home_team_id
+    LEFT JOIN teams at ON at.id = m.away_team_id
+    JOIN groups g ON g.id = m.group_id
+    JOIN competitions c ON c.id = g.competition_id
+    JOIN organizations o ON o.id = c.organization_id
+    ${whereSql}
+    ORDER BY me.created_at DESC, me.id DESC
+    LIMIT ${limitParam}
+    `,
+    params
+  );
+
+  return rows.map((row) => {
+    const { title, subtitle } = buildEventSummary(row);
+    return {
+      id: toNum(row.id),
+      matchId: toNum(row.match_id),
+      eventType: String(row.event_type),
+      payload: parseJsonObject(row.payload),
+      createdAt: toIsoString(row.created_at) ?? new Date().toISOString(),
+      title,
+      subtitle,
+      groupId: toNum(row.group_id),
+      groupName: String(row.group_name),
+      organizationCode: String(row.organization_code),
+      homeTeamId: toNum(row.home_team_id),
+      awayTeamId: toNullableNum(row.away_team_id),
+    };
+  });
+}
+
+export async function listMapVenues(filters: {
+  org?: string;
+  groupId?: number;
+  q?: string;
+} = {}): Promise<MapVenuesResponseDto> {
+  const db = await getDbClient();
+  const clauses: string[] = ["s.is_active = $1", "m.venue_id IS NOT NULL"];
+  const params: unknown[] = [true];
+
+  const pushParam = (val: unknown): string => {
+    params.push(val);
+    return `$${params.length}`;
+  };
+
+  if (filters.org) {
+    clauses.push(`UPPER(o.code) = UPPER(${pushParam(filters.org)})`);
+  }
+  if (filters.groupId && filters.groupId > 0) {
+    clauses.push(`m.group_id = ${pushParam(filters.groupId)}`);
+  }
+  if (filters.q && filters.q.trim()) {
+    const like = pushParam(`%${filters.q.trim().toLowerCase()}%`);
+    clauses.push(`(
+      LOWER(v.name) LIKE ${like}
+      OR LOWER(COALESCE(v.city, '')) LIKE ${like}
+      OR LOWER(COALESCE(v.address, '')) LIKE ${like}
+      OR LOWER(COALESCE(v.province, '')) LIKE ${like}
+    )`);
+  }
+
+  const [rows, groups] = await Promise.all([
+    db.query<Record<string, unknown>>(
+      `
+      SELECT
+        v.id AS venue_id,
+        v.name AS venue_name,
+        v.address AS venue_address,
+        v.city AS venue_city,
+        v.province AS venue_province,
+        v.lat AS venue_lat,
+        v.lng AS venue_lng,
+        m.id AS match_id,
+        m.group_id,
+        g.name AS group_name,
+        c.name AS competition_name,
+        c.category,
+        o.code AS organization_code,
+        m.match_date,
+        m.status,
+        ht.name AS home_team_name,
+        at.name AS away_team_name,
+        m.home_sets,
+        m.away_sets
+      FROM matches m
+      JOIN venues v ON v.id = m.venue_id
+      JOIN groups g ON g.id = m.group_id
+      JOIN competitions c ON c.id = g.competition_id
+      JOIN organizations o ON o.id = c.organization_id
+      JOIN seasons s ON s.id = c.season_id
+      JOIN teams ht ON ht.id = m.home_team_id
+      LEFT JOIN teams at ON at.id = m.away_team_id
+      WHERE ${clauses.join(" AND ")}
+      ORDER BY
+        CASE WHEN m.match_date IS NULL THEN 1 ELSE 0 END ASC,
+        m.match_date ASC,
+        m.id ASC
+      `,
+      params
+    ),
+    listGroups({ org: filters.org }),
+  ]);
+
+  interface VenueAccumulator {
+    venue: VenueDto;
+    orgCounts: Map<string, number>;
+    groupIdSet: Set<number>;
+    upcomingMatches: MapVenueMatchDto[];
+    recentMatches: MapVenueMatchDto[];
+    totalMatchesCount: number;
+  }
+
+  const venueMap = new Map<number, VenueAccumulator>();
+
+  for (const row of rows) {
+    const venueId = toNum(row.venue_id);
+    let acc = venueMap.get(venueId);
+    if (!acc) {
+      acc = {
+        venue: {
+          id: venueId,
+          name: String(row.venue_name),
+          address: row.venue_address ? String(row.venue_address) : null,
+          city: row.venue_city ? String(row.venue_city) : null,
+          province: row.venue_province ? String(row.venue_province) : null,
+          lat: toNullableNum(row.venue_lat),
+          lng: toNullableNum(row.venue_lng),
+        },
+        orgCounts: new Map(),
+        groupIdSet: new Set(),
+        upcomingMatches: [],
+        recentMatches: [],
+        totalMatchesCount: 0,
+      };
+      venueMap.set(venueId, acc);
+    }
+
+    const orgCode = String(row.organization_code).toUpperCase();
+    acc.orgCounts.set(orgCode, (acc.orgCounts.get(orgCode) ?? 0) + 1);
+    acc.groupIdSet.add(toNum(row.group_id));
+    acc.totalMatchesCount++;
+
+    const status = String(row.status) as MatchStatusType;
+    const matchDto: MapVenueMatchDto = {
+      id: toNum(row.match_id),
+      groupId: toNum(row.group_id),
+      groupName: String(row.group_name),
+      competitionName: String(row.competition_name),
+      category: String(row.category),
+      organizationCode: orgCode,
+      matchDate: toIsoString(row.match_date),
+      status,
+      homeTeamName: String(row.home_team_name),
+      awayTeamName: row.away_team_name ? String(row.away_team_name) : null,
+      homeSets: toNullableNum(row.home_sets),
+      awaySets: toNullableNum(row.away_sets),
+    };
+
+    if (status === "LIVE" || status === "SCHEDULED") {
+      acc.upcomingMatches.push(matchDto);
+    } else if (status === "FINISHED") {
+      acc.recentMatches.push(matchDto);
+    }
+  }
+
+  const totalVenues = venueMap.size;
+  const mappedVenues: MapVenueDto[] = [];
+  const activeOrgFilter = filters.org?.trim().toUpperCase();
+
+  for (const acc of venueMap.values()) {
+    if (acc.venue.lat === null || acc.venue.lng === null) {
+      continue;
+    }
+
+    const sortedOrgs = Array.from(acc.orgCounts.entries()).sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      return a[0].localeCompare(b[0]);
+    });
+
+    const primaryOrgCode =
+      activeOrgFilter && acc.orgCounts.has(activeOrgFilter)
+        ? activeOrgFilter
+        : sortedOrgs[0]?.[0] ?? "CSI";
+
+    const recentDesc = [...acc.recentMatches]
+      .sort((a, b) => {
+        const ta = a.matchDate ? new Date(a.matchDate).getTime() : 0;
+        const tb = b.matchDate ? new Date(b.matchDate).getTime() : 0;
+        return tb - ta;
+      })
+      .slice(0, 3);
+
+    mappedVenues.push({
+      ...acc.venue,
+      lat: acc.venue.lat,
+      lng: acc.venue.lng,
+      organizationCodes: sortedOrgs.map(([code]) => code),
+      primaryOrgCode,
+      groupIds: Array.from(acc.groupIdSet),
+      upcomingMatchesCount: acc.upcomingMatches.length,
+      totalMatchesCount: acc.totalMatchesCount,
+      upcomingMatches: acc.upcomingMatches.slice(0, 6),
+      recentMatches: recentDesc,
+    });
+  }
+
+  mappedVenues.sort((a, b) => {
+    if (b.upcomingMatchesCount !== a.upcomingMatchesCount) {
+      return b.upcomingMatchesCount - a.upcomingMatchesCount;
+    }
+    if (b.totalMatchesCount !== a.totalMatchesCount) {
+      return b.totalMatchesCount - a.totalMatchesCount;
+    }
+    return a.name.localeCompare(b.name, "it");
+  });
+
+  return {
+    venues: mappedVenues,
+    totalGeocoded: mappedVenues.length,
+    totalVenues,
+    groups: groups.map((g) => ({
+      id: g.id,
+      name: g.name,
+      competitionName: g.competitionName,
+      organizationCode: g.organizationCode,
+    })),
+  };
+}
+
+export async function createFeedback(input: {
+  category: string;
+  message: string;
+  pageUrl: string | null;
+  contact: string | null;
+  userAgent: string | null;
+}): Promise<{ id: number | null }> {
+  const db = await getDbClient();
+  if (db.dialect === "postgresql") {
+    const res = await db.execute(
+      `
+      INSERT INTO feedback (category, message, page_url, contact, user_agent, status)
+      VALUES ($1, $2, $3, $4, $5, 'NEW')
+      RETURNING id
+      `,
+      [input.category, input.message, input.pageUrl, input.contact, input.userAgent]
+    );
+    return { id: res.lastInsertRowid ?? null };
+  }
+
+  const res = await db.execute(
+    `
+    INSERT INTO feedback (category, message, page_url, contact, user_agent, status)
+    VALUES ($1, $2, $3, $4, $5, 'NEW')
+    `,
+    [input.category, input.message, input.pageUrl, input.contact, input.userAgent]
+  );
+  return { id: res.lastInsertRowid ?? null };
+}

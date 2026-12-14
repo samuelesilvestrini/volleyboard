@@ -1,0 +1,111 @@
+name: VolleyBoard Scraper
+
+on:
+  schedule:
+    # Weekend: ogni 30 minuti tra le 08:00 e le 23:30 UTC (sabato e domenica)
+    - cron: "*/30 8-23 * * 6,0"
+    # Giorni feriali: una volta al giorno alle 06:00 UTC
+    - cron: "0 6 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      adapter:
+        description: "Adapter da eseguire"
+        type: choice
+        required: true
+        default: "all"
+        options:
+          - all
+          - csi_live
+          - fipav
+          - legavolley
+      committee:
+        description: "Comitato CSI target (es. Modena)"
+        required: true
+        default: "Modena"
+      fipav_scope:
+        description: "Perimetro FIPAV"
+        type: choice
+        required: true
+        default: "all"
+        options:
+          - all
+          - serie_b
+          - parma
+          - modena
+      geocode:
+        description: "Esegui geocoding Nominatim per nuove palestre"
+        type: boolean
+        default: true
+      geocode_limit:
+        description: "Massimo palestre geocodificate per federazione"
+        required: false
+        default: "20"
+
+concurrency:
+  group: volleyboard-scrape
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: scraper
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify DATABASE_URL secret
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::Secret DATABASE_URL non configurato nelle impostazioni del repository."
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "scraper/pyproject.toml"
+
+      - name: Install scraper package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Run database migrations (Alembic)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: alembic upgrade head
+
+      - name: Run multi-federation scrapers (CSI, FIPAV, Lega Volley)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+          SCRAPER_RATE_LIMIT_SECONDS: ${{ vars.SCRAPER_RATE_LIMIT_SECONDS || '2.5' }}
+          NOMINATIM_EMAIL: ${{ vars.NOMINATIM_EMAIL || '' }}
+        run: |
+          ADAPTER="${{ github.event.inputs.adapter || 'all' }}"
+          COMMITTEE="${{ github.event.inputs.committee || 'Modena' }}"
+          FIPAV_SCOPE="${{ github.event.inputs.fipav_scope || 'all' }}"
+          volleyboard-scraper scrape \
+            --adapter "$ADAPTER" \
+            --committee "$COMMITTEE" \
+            --fipav-scope "$FIPAV_SCOPE"
+
+      - name: Geocode new venues (Nominatim)
+        if: ${{ github.event.inputs.geocode != 'false' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+          NOMINATIM_EMAIL: ${{ vars.NOMINATIM_EMAIL || '' }}
+        run: |
+          LIMIT="${{ github.event.inputs.geocode_limit || '20' }}"
+          volleyboard-scraper geocode --org LEGAVOLLEY --limit "$LIMIT"
+          volleyboard-scraper geocode --org CSI --limit "$LIMIT"
+          volleyboard-scraper geocode --org FIPAV --limit "$LIMIT"
