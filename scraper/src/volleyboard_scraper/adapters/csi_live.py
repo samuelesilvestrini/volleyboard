@@ -11,6 +11,7 @@ from selectolax.lexbor import LexborHTMLParser, LexborNode
 from volleyboard_scraper.core.base_scraper import BaseScraper
 from volleyboard_scraper.core.http_client import AsyncRateLimitedHttpClient, RateLimitedHttpClient
 from volleyboard_scraper.core.normalizer import (
+    clean_competition_title,
     detect_match_status,
     infer_gender_from_text,
     is_bye_marker,
@@ -281,13 +282,16 @@ def _parse_italian_datetime(date_str: str | None, time_str: str | None) -> datet
         return None
 
 
-def _extract_category_and_gender(comp_title: str) -> tuple[str, GenderType]:
-    parts = [p.strip() for p in comp_title.split("/") if p.strip()]
-    category = parts[-1] if parts else comp_title.strip()
-    gender = infer_gender_from_text(comp_title)
+def _extract_category_and_gender(
+    comp_title: str, group_name: str = ""
+) -> tuple[str, str, GenderType]:
+    cleaned_comp = clean_competition_title(comp_title)
+    parts = [p.strip() for p in cleaned_comp.split("/") if p.strip()]
+    category = clean_competition_title(parts[-1]) if parts else cleaned_comp
+    gender = infer_gender_from_text(f"{comp_title} {group_name}")
     if gender not in {"M", "F", "MIXED"}:
         gender = "MIXED"
-    return category, gender  # type: ignore[return-value]
+    return cleaned_comp, category, gender  # type: ignore[return-value]
 
 
 class CsiLiveScraper(BaseScraper):
@@ -469,7 +473,6 @@ class CsiLiveScraper(BaseScraper):
             item = h3.parent
             if item is None:
                 continue
-            category, gender = _extract_category_and_gender(comp_title)
 
             for link in item.css("ul.list-gironi a"):
                 href = link.attributes.get("href")
@@ -483,6 +486,9 @@ class CsiLiveScraper(BaseScraper):
                 group_name = (
                     " ".join(link.text(separator=" ", strip=True).split()) or "Girone Unico"
                 )
+                cleaned_comp, category, gender = _extract_category_and_gender(
+                    comp_title, group_name
+                )
                 ext_match = _GROUP_ID_RE.search(canonical)
                 external_id = ext_match.group(1) if ext_match else None
 
@@ -492,7 +498,7 @@ class CsiLiveScraper(BaseScraper):
                         organization_name=self.committee_name,
                         territory=territory,
                         season_label=season_label,
-                        competition_name=comp_title,
+                        competition_name=cleaned_comp,
                         category=category,
                         gender=gender,
                         group_name=group_name,

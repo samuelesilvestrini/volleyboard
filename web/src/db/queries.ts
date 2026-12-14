@@ -1,5 +1,13 @@
 import { getDbClient, getDbInfo, type DbDialect } from "./client";
+import {
+  CATEGORY_BUCKET_META,
+  classifyCategoryBucket,
+  getRegionForTerritory,
+  getTerritoriesForRegions,
+} from "@/lib/geo";
 import type {
+  FacetOptionDto,
+  FilterFacetsResponseDto,
   GenderType,
   GroupDetailDto,
   GroupSummaryDto,
@@ -436,8 +444,12 @@ export interface MatchQueryFilters {
   category?: string;
   categories?: string[];
   gender?: string;
+  region?: string;
+  regions?: string[];
   territory?: string;
   territories?: string[];
+  city?: string;
+  cities?: string[];
   status?: string;
   period?: string;
   dateFrom?: string;
@@ -501,7 +513,7 @@ export async function listMatches(
         catParts.push(`LOWER(c.category) LIKE '%divisione%'`);
       } else if (lower === "__open__") {
         catParts.push(
-          `(LOWER(c.category) LIKE '%open%' AND LOWER(c.category) NOT LIKE '%misto%')`
+          `(UPPER(o.code) = 'CSI' AND NOT (LOWER(c.category) LIKE '%under%' OR LOWER(c.category) LIKE '%u1%' OR LOWER(c.category) LIKE '%u2%' OR LOWER(c.category) LIKE '%giovan%' OR LOWER(c.category) LIKE '%ragazz%' OR LOWER(c.category) LIKE '%alliev%' OR LOWER(c.category) LIKE '%junior%' OR LOWER(c.category) LIKE '%esordient%' OR LOWER(c.category) LIKE '%16 %' OR LOWER(c.category) LIKE '%18 %' OR LOWER(c.category) LIKE '%21 %'))`
         );
       } else if (lower === "__misto__") {
         catParts.push(`LOWER(c.category) LIKE '%mist%'`);
@@ -514,6 +526,25 @@ export async function listMatches(
 
   if (filters.gender) {
     clauses.push(`UPPER(c.gender) = UPPER(${pushParam(filters.gender)})`);
+  }
+
+  const regionList = Array.from(
+    new Set(
+      [...(filters.regions ?? []), ...(filters.region ? [filters.region] : [])]
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+  if (regionList.length > 0) {
+    const regionTerritories = getTerritoriesForRegions(regionList);
+    if (regionTerritories.length > 0) {
+      const placeholders = regionTerritories
+        .map((t) => `LOWER(${pushParam(t)})`)
+        .join(", ");
+      clauses.push(`LOWER(o.territory) IN (${placeholders})`);
+    } else {
+      clauses.push("1 = 0");
+    }
   }
 
   const territoryList = Array.from(
@@ -533,6 +564,22 @@ export async function listMatches(
       .map((t) => `LOWER(${pushParam(t)})`)
       .join(", ");
     clauses.push(`LOWER(o.territory) IN (${placeholders})`);
+  }
+
+  const cityList = Array.from(
+    new Set(
+      [...(filters.cities ?? []), ...(filters.city ? [filters.city] : [])]
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+  if (cityList.length === 1) {
+    clauses.push(`LOWER(COALESCE(v.city, '')) = LOWER(${pushParam(cityList[0])})`);
+  } else if (cityList.length > 1) {
+    const placeholders = cityList
+      .map((ct) => `LOWER(${pushParam(ct)})`)
+      .join(", ");
+    clauses.push(`LOWER(COALESCE(v.city, '')) IN (${placeholders})`);
   }
 
   // Filtro periodo (this_week | next_week | custom)
@@ -1639,5 +1686,280 @@ export async function listTeamsDirectory(filters: {
       groupId: toNullableNum(row.group_id),
       groupName: row.group_name ? String(row.group_name) : null,
     })),
+  };
+}
+
+export async function getFilterFacets(options: {
+  scope: "matches" | "groups";
+  status?: string;
+  period?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  orgs?: string[];
+  gender?: string;
+  categories?: string[];
+  regions?: string[];
+  territories?: string[];
+  cities?: string[];
+  teamIds?: number[];
+  q?: string;
+}): Promise<FilterFacetsResponseDto> {
+  const db = await getDbClient();
+  const clauses: string[] = ["s.is_active = $1"];
+  const params: unknown[] = [true];
+  const pushParam = (val: unknown): string => {
+    params.push(val);
+    return `$${params.length}`;
+  };
+
+  if (options.scope === "matches") {
+    const statusKey = (options.status || "upcoming").toLowerCase();
+    if (statusKey === "upcoming") {
+      clauses.push(`m.status IN ('SCHEDULED', 'LIVE')`);
+    } else if (statusKey === "recent") {
+      clauses.push(`m.status = 'FINISHED'`);
+    } else if (statusKey === "postponed_tbd") {
+      const tVal = pushParam(true);
+      clauses.push(`(m.status IN ('POSTPONED', 'TBD') OR m.is_bye = ${tVal})`);
+    }
+
+    const periodKey = (options.period || "all").toLowerCase();
+    if (periodKey === "this_week") {
+      const { startKey, endKey } = getWeekRangeRome(0);
+      const p1 = pushParam(formatDbTimestamp(romeMidnightUtc(startKey), db.dialect));
+      const p2 = pushParam(
+        formatDbTimestamp(romeMidnightUtc(addDaysYmd(endKey, 1)), db.dialect)
+      );
+      clauses.push(`m.match_date >= ${p1} AND m.match_date < ${p2}`);
+    } else if (periodKey === "next_week") {
+      const { startKey, endKey } = getWeekRangeRome(1);
+      const p1 = pushParam(formatDbTimestamp(romeMidnightUtc(startKey), db.dialect));
+      const p2 = pushParam(
+        formatDbTimestamp(romeMidnightUtc(addDaysYmd(endKey, 1)), db.dialect)
+      );
+      clauses.push(`m.match_date >= ${p1} AND m.match_date < ${p2}`);
+    } else if (periodKey === "custom") {
+      const ymdRe = /^\d{4}-\d{2}-\d{2}$/;
+      if (options.dateFrom && ymdRe.test(options.dateFrom)) {
+        const p1 = pushParam(
+          formatDbTimestamp(romeMidnightUtc(options.dateFrom), db.dialect)
+        );
+        clauses.push(`m.match_date >= ${p1}`);
+      }
+      if (options.dateTo && ymdRe.test(options.dateTo)) {
+        const p2 = pushParam(
+          formatDbTimestamp(
+            romeMidnightUtc(addDaysYmd(options.dateTo, 1)),
+            db.dialect
+          )
+        );
+        clauses.push(`m.match_date < ${p2}`);
+      }
+    }
+
+    if (options.teamIds && options.teamIds.length > 0) {
+      const ph = options.teamIds.map((id) => pushParam(id)).join(", ");
+      clauses.push(`(m.home_team_id IN (${ph}) OR m.away_team_id IN (${ph}))`);
+    }
+
+    if (options.q && options.q.trim()) {
+      const like = pushParam(`%${options.q.trim().toLowerCase()}%`);
+      clauses.push(`(
+        LOWER(ht.name) LIKE ${like}
+        OR LOWER(COALESCE(at.name, '')) LIKE ${like}
+        OR LOWER(g.name) LIKE ${like}
+        OR LOWER(c.name) LIKE ${like}
+        OR LOWER(COALESCE(v.name, '')) LIKE ${like}
+        OR LOWER(COALESCE(v.city, '')) LIKE ${like}
+        OR LOWER(o.territory) LIKE ${like}
+      )`);
+    }
+  } else {
+    if (options.q && options.q.trim()) {
+      const like = pushParam(`%${options.q.trim().toLowerCase()}%`);
+      clauses.push(`(
+        LOWER(g.name) LIKE ${like}
+        OR LOWER(c.name) LIKE ${like}
+        OR LOWER(c.category) LIKE ${like}
+        OR LOWER(o.territory) LIKE ${like}
+        OR LOWER(o.name) LIKE ${like}
+      )`);
+    }
+  }
+
+  const sql =
+    options.scope === "matches"
+      ? `
+      SELECT
+        UPPER(o.code) AS org_code,
+        o.territory AS territory,
+        UPPER(c.gender) AS gender,
+        c.category AS category,
+        v.city AS city,
+        COUNT(*) AS cnt
+      FROM matches m
+      JOIN groups g ON g.id = m.group_id
+      JOIN competitions c ON c.id = g.competition_id
+      JOIN organizations o ON o.id = c.organization_id
+      JOIN seasons s ON s.id = c.season_id
+      JOIN teams ht ON ht.id = m.home_team_id
+      LEFT JOIN teams at ON at.id = m.away_team_id
+      LEFT JOIN venues v ON v.id = m.venue_id
+      WHERE ${clauses.join(" AND ")}
+      GROUP BY UPPER(o.code), o.territory, UPPER(c.gender), c.category, v.city
+      `
+      : `
+      SELECT
+        UPPER(o.code) AS org_code,
+        o.territory AS territory,
+        UPPER(c.gender) AS gender,
+        c.category AS category,
+        NULL AS city,
+        COUNT(*) AS cnt
+      FROM groups g
+      JOIN competitions c ON c.id = g.competition_id
+      JOIN organizations o ON o.id = c.organization_id
+      JOIN seasons s ON s.id = c.season_id
+      WHERE ${clauses.join(" AND ")}
+      GROUP BY UPPER(o.code), o.territory, UPPER(c.gender), c.category
+      `;
+
+  const rows = await db.query<Record<string, unknown>>(sql, params);
+
+  const selOrgs = new Set((options.orgs ?? []).map((x) => x.toUpperCase()));
+  const selGender = (options.gender ?? "").toUpperCase();
+  const selCats = new Set(options.categories ?? []);
+  const selRegions = new Set((options.regions ?? []).map((x) => x.toLowerCase()));
+  const selTerrs = new Set((options.territories ?? []).map((x) => x.toLowerCase()));
+  const selCities = new Set((options.cities ?? []).map((x) => x.toLowerCase()));
+
+  const orgCounts = new Map<string, number>();
+  const genderCounts = new Map<string, number>();
+  const catCounts = new Map<string, number>();
+  const regionCounts = new Map<string, number>();
+  const terrCounts = new Map<string, { region: string; count: number }>();
+  const cityCounts = new Map<string, { territory: string; region: string; count: number }>();
+  let total = 0;
+
+  for (const r of rows) {
+    const orgCode = String(r.org_code || "").toUpperCase();
+    const territory = String(r.territory || "").trim();
+    const region = getRegionForTerritory(territory);
+    const gender = String(r.gender || "MIXED").toUpperCase();
+    const category = String(r.category || "");
+    const catBucket = classifyCategoryBucket(category, orgCode);
+    const cityRaw = r.city ? String(r.city).trim() : "";
+    const cnt = toNum(r.cnt);
+
+    const matchOrg = selOrgs.size === 0 || selOrgs.has(orgCode);
+    const matchGender = !selGender || gender === selGender;
+    const matchCat =
+      selCats.size === 0 ||
+      selCats.has(catBucket) ||
+      selCats.has(category);
+    const matchRegion =
+      selRegions.size === 0 || selRegions.has(region.toLowerCase());
+    const matchTerr =
+      selTerrs.size === 0 || selTerrs.has(territory.toLowerCase());
+    const matchCity =
+      selCities.size === 0 || (cityRaw !== "" && selCities.has(cityRaw.toLowerCase()));
+
+    if (matchOrg && matchGender && matchCat && matchRegion && matchTerr && matchCity) {
+      total += cnt;
+    }
+    if (matchGender && matchCat && matchRegion && matchTerr && matchCity) {
+      orgCounts.set(orgCode, (orgCounts.get(orgCode) ?? 0) + cnt);
+    }
+    if (matchOrg && matchCat && matchRegion && matchTerr && matchCity) {
+      genderCounts.set(gender, (genderCounts.get(gender) ?? 0) + cnt);
+    }
+    if (matchOrg && matchGender && matchRegion && matchTerr && matchCity) {
+      catCounts.set(catBucket, (catCounts.get(catBucket) ?? 0) + cnt);
+    }
+    if (matchOrg && matchGender && matchCat) {
+      regionCounts.set(region, (regionCounts.get(region) ?? 0) + cnt);
+    }
+    if (matchOrg && matchGender && matchCat && matchRegion) {
+      if (territory) {
+        const prev = terrCounts.get(territory);
+        terrCounts.set(territory, {
+          region,
+          count: (prev?.count ?? 0) + cnt,
+        });
+      }
+    }
+    if (matchOrg && matchGender && matchCat && matchRegion && matchTerr && cityRaw) {
+      const normalizedCity = cityRaw
+        .toLowerCase()
+        .replace(/(^|\s)\S/g, (ch) => ch.toUpperCase());
+      const prev = cityCounts.get(normalizedCity);
+      cityCounts.set(normalizedCity, {
+        territory,
+        region,
+        count: (prev?.count ?? 0) + cnt,
+      });
+    }
+  }
+
+  const orgLabels: Record<string, string> = {
+    CSI: "CSI",
+    FIPAV: "FIPAV",
+    LEGAVOLLEY: "Lega Volley",
+  };
+  const orgs: FacetOptionDto[] = ["CSI", "FIPAV", "LEGAVOLLEY"]
+    .map((code) => ({
+      value: code,
+      label: orgLabels[code] ?? code,
+      count: orgCounts.get(code) ?? 0,
+    }))
+    .filter((o) => o.count > 0 || selOrgs.has(o.value));
+
+  const genders: FacetOptionDto[] = [
+    { value: "M", label: "Maschile", count: genderCounts.get("M") ?? 0 },
+    { value: "F", label: "Femminile", count: genderCounts.get("F") ?? 0 },
+    { value: "MIXED", label: "Misto", count: genderCounts.get("MIXED") ?? 0 },
+  ].filter((g) => g.count > 0 || selGender === g.value);
+
+  const categories: FacetOptionDto[] = CATEGORY_BUCKET_META.map((meta) => ({
+    value: meta.value,
+    label: meta.label,
+    orgCode: meta.orgCode,
+    count: catCounts.get(meta.value) ?? 0,
+  })).filter((c) => c.count > 0 || selCats.has(c.value));
+
+  const regions: FacetOptionDto[] = Array.from(regionCounts.entries())
+    .map(([value, count]) => ({ value, label: value, count }))
+    .filter((r) => r.count > 0)
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "it"));
+
+  const territories: FacetOptionDto[] = Array.from(terrCounts.entries())
+    .map(([value, info]) => ({
+      value,
+      label: value,
+      region: info.region,
+      count: info.count,
+    }))
+    .filter((t) => t.count > 0)
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "it"));
+
+  const cities: FacetOptionDto[] = Array.from(cityCounts.entries())
+    .map(([value, info]) => ({
+      value,
+      label: value,
+      territory: info.territory,
+      region: info.region,
+      count: info.count,
+    }))
+    .filter((c) => c.count > 0)
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "it"));
+
+  return {
+    total,
+    orgs,
+    genders,
+    categories,
+    regions,
+    territories,
+    cities,
   };
 }

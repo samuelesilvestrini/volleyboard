@@ -1,37 +1,54 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Bell, CalendarPlus, Star, Trash2 } from "lucide-react";
+import {
+  Bookmark,
+  CalendarPlus,
+  Search,
+  Star,
+  Trash2,
+  Trophy,
+  X,
+} from "lucide-react";
 import { useFavorites } from "@/lib/favorites";
-import { formatItalianDateTime } from "@/lib/links";
-import type { MatchDto, NotificationEventDto } from "@/lib/types";
+import type { MatchDto, TeamDirectoryItemDto } from "@/lib/types";
 import { MatchCard } from "./MatchCard";
-import { OrgBadge } from "./OrgBadge";
+import { GenderBadge, OrgBadge } from "./OrgBadge";
 import { TeamAvatar } from "./TeamAvatar";
 
 export function FavoritesPageView() {
   const {
     favorites,
+    savedSearches,
     hydrated,
     totalCount,
     toggleTeam,
     toggleGroup,
+    deleteSavedSearch,
     clearFavorites,
   } = useFavorites();
+
   const [matches, setMatches] = useState<MatchDto[]>([]);
-  const [events, setEvents] = useState<NotificationEventDto[]>([]);
   const [loading, setLoading] = useState(false);
+  const [tab, setTab] = useState<"upcoming" | "recent">("upcoming");
+
+  // Ricerca rapida per aggiungere una squadra ai Preferiti
+  const [teamQuery, setTeamQuery] = useState("");
+  const [teamResults, setTeamResults] = useState<TeamDirectoryItemDto[]>([]);
+  const [searchingTeams, setSearchingTeams] = useState(false);
 
   useEffect(() => {
     if (!hydrated || totalCount === 0) {
       setMatches([]);
-      setEvents([]);
       return;
     }
     let active = true;
     setLoading(true);
-    const params = new URLSearchParams({ limit: "30" });
+    const params = new URLSearchParams({
+      status: tab,
+      limit: "60",
+    });
     if (favorites.teams.length > 0) {
       params.set("teamIds", favorites.teams.map((t) => t.id).join(","));
     }
@@ -39,19 +56,14 @@ export function FavoritesPageView() {
       params.set("groupIds", favorites.groups.map((g) => g.id).join(","));
     }
 
-    Promise.all([
-      fetch(`/api/matches?${params.toString()}`).then((r) => r.json()),
-      fetch(`/api/notifications?${params.toString()}`).then((r) => r.json()),
-    ])
-      .then(([mData, nData]) => {
+    fetch(`/api/matches?${params.toString()}`)
+      .then((r) => r.json())
+      .then((mData) => {
         if (!active) return;
         setMatches(Array.isArray(mData.matches) ? mData.matches : []);
-        setEvents(Array.isArray(nData.events) ? nData.events : []);
       })
       .catch(() => {
-        if (!active) return;
-        setMatches([]);
-        setEvents([]);
+        if (active) setMatches([]);
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -60,195 +72,369 @@ export function FavoritesPageView() {
     return () => {
       active = false;
     };
-  }, [hydrated, totalCount, favorites]);
+  }, [hydrated, totalCount, favorites, tab]);
+
+  useEffect(() => {
+    const q = teamQuery.trim();
+    if (q.length < 2) {
+      setTeamResults([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      setSearchingTeams(true);
+      fetch(`/api/teams?q=${encodeURIComponent(q)}&limit=12`, {
+        signal: controller.signal,
+      })
+        .then((r) => r.json())
+        .then((data) => {
+          if (Array.isArray(data.teams)) setTeamResults(data.teams);
+        })
+        .catch(() => undefined)
+        .finally(() => setSearchingTeams(false));
+    }, 180);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [teamQuery]);
+
+  const savedTeamIds = useMemo(
+    () => new Set(favorites.teams.map((t) => t.id)),
+    [favorites.teams]
+  );
 
   if (!hydrated) {
     return (
-      <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+      <div className="rounded-2xl border border-[#1f2937] bg-[#111827] p-8 text-center text-xs text-slate-400">
         Caricamento preferiti...
       </div>
     );
   }
 
   return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-start">
-      <div className="space-y-4 lg:sticky lg:top-[68px] lg:col-span-4">
-        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Star className="h-5 w-5 fill-orange-500 text-orange-500" />
-              <h1 className="text-base font-extrabold text-slate-900 dark:text-slate-100">
-                I miei Preferiti
+    <div className="space-y-6">
+      {/* Header + Ricerca rapida squadra da aggiungere */}
+      <section className="space-y-3 rounded-2xl border border-[#1f2937] bg-[#111827] p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-[#f59e0b]/15 text-[#fbbf24]">
+              <Star className="h-4 w-4 fill-[#f59e0b]" />
+            </span>
+            <div>
+              <h1 className="text-base font-extrabold text-[#f9fafb]">
+                Preferiti
               </h1>
+              <p className="text-xs text-slate-400">
+                Squadre seguite, gironi salvati e ricerche rapide sul tuo dispositivo
+              </p>
             </div>
-            {totalCount > 0 && (
-              <button
-                type="button"
-                onClick={clearFavorites}
-                className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500 hover:text-rose-600 dark:text-slate-400"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>Svuota</span>
-              </button>
-            )}
           </div>
 
-          {totalCount === 0 ? (
-            <div className="mt-3 rounded-xl bg-slate-100 p-4 text-center dark:bg-slate-950">
-              <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Nessuna squadra o girone salvato
-              </p>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Premi la stellina su qualsiasi partita, classifica o girone per
-                seguirlo qui e sincronizzare il calendario .ics.
-              </p>
-              <Link
-                href="/gironi"
-                className="mt-3 inline-flex rounded-xl bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 dark:bg-blue-600"
-              >
-                Sfoglia i gironi
-              </Link>
-            </div>
-          ) : (
-            <div className="mt-3 space-y-3">
-              {favorites.groups.length > 0 && (
-                <div className="space-y-1.5">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    Gironi seguiti
-                  </p>
-                  {favorites.groups.map((g) => (
-                    <div
-                      key={g.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950"
-                    >
-                      <Link href={`/gironi/${g.id}`} className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <OrgBadge code={g.orgCode} />
-                          <span className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">
-                            {g.competitionName} — {g.name}
-                          </span>
-                        </div>
-                      </Link>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <a
-                          href={`/api/calendar/group/${g.id}.ics`}
-                          title="Feed .ics girone"
-                          className="rounded-lg border border-slate-200 bg-white p-1.5 text-blue-700 hover:bg-blue-50 dark:border-slate-700 dark:bg-slate-900 dark:text-blue-400"
-                        >
-                          <CalendarPlus className="h-3.5 w-3.5" />
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => toggleGroup(g)}
-                          aria-label={`Rimuovi ${g.name}`}
-                          className="rounded-lg p-1.5 text-orange-500"
-                        >
-                          <Star className="h-4 w-4 fill-orange-500" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+          {totalCount > 0 && (
+            <button
+              type="button"
+              onClick={clearFavorites}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#1f2937] bg-[#090d16] px-3 py-1.5 text-xs font-bold text-slate-400 transition-colors hover:border-rose-500/40 hover:text-rose-300"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Svuota preferiti</span>
+            </button>
+          )}
+        </div>
 
-              {favorites.teams.length > 0 && (
-                <div className="space-y-1.5">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    Squadre seguite
-                  </p>
-                  {favorites.teams.map((t) => (
-                    <div
-                      key={t.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950"
-                    >
-                      <Link href={`/squadre/${t.id}`} className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <TeamAvatar name={t.name} size="xs" />
-                          <span className="truncate text-xs font-bold text-slate-900 dark:text-slate-100">
-                            {t.name}
-                          </span>
-                        </div>
-                      </Link>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <a
-                          href={`/api/calendar/team/${t.id}.ics`}
-                          title="Feed .ics squadra"
-                          className="rounded-lg border border-slate-200 bg-white p-1.5 text-blue-700 hover:bg-blue-50 dark:border-slate-700 dark:bg-slate-900 dark:text-blue-400"
-                        >
-                          <CalendarPlus className="h-3.5 w-3.5" />
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => toggleTeam(t)}
-                          aria-label={`Rimuovi ${t.name}`}
-                          className="rounded-lg p-1.5 text-orange-500"
-                        >
-                          <Star className="h-4 w-4 fill-orange-500" />
-                        </button>
+        {/* Barra ricerca rapida per aggiungere una squadra */}
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <input
+            type="search"
+            value={teamQuery}
+            onChange={(e) => setTeamQuery(e.target.value)}
+            placeholder="Aggiungi una squadra ai preferiti (es. Modena, Milano, Volley...)..."
+            className="w-full rounded-full border border-[#1f2937] bg-[#090d16] py-2.5 pl-11 pr-9 text-sm font-medium text-[#f9fafb] placeholder:text-slate-500 focus:border-[#f59e0b] focus:bg-[#090d16] focus:outline-none"
+          />
+          {teamQuery && (
+            <button
+              type="button"
+              onClick={() => setTeamQuery("")}
+              aria-label="Pulisci ricerca"
+              className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        {teamQuery.trim().length >= 2 && (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {searchingTeams ? (
+              <p className="col-span-full py-2 text-xs text-slate-400">
+                Ricerca squadre...
+              </p>
+            ) : teamResults.length === 0 ? (
+              <p className="col-span-full py-2 text-xs text-slate-400">
+                Nessuna squadra trovata per &quot;{teamQuery}&quot;.
+              </p>
+            ) : (
+              teamResults.map((t) => {
+                const isFav = savedTeamIds.has(t.id);
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      toggleTeam({
+                        id: t.id,
+                        name: t.name,
+                        groupId: t.groupId,
+                        groupName: t.groupName,
+                        orgCode: t.organizationCode,
+                      });
+                    }}
+                    className={`flex items-center justify-between gap-2 rounded-xl border p-2.5 text-left transition-colors ${
+                      isFav
+                        ? "border-[#f59e0b]/60 bg-[#f59e0b]/10"
+                        : "border-[#1f2937] bg-[#090d16] hover:border-[#3b82f6]"
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <TeamAvatar name={t.name} size="xs" />
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-bold text-[#f9fafb]">
+                          {t.name}
+                        </p>
+                        <p className="truncate text-[11px] text-slate-400">
+                          {t.category} · {t.territory}
+                        </p>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <GenderBadge gender={t.gender} />
+                      <Star
+                        className={`h-4 w-4 ${
+                          isFav
+                            ? "fill-[#f59e0b] text-[#f59e0b]"
+                            : "text-slate-500"
+                        }`}
+                      />
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 3 Colonne compatte: Squadre seguite | Gironi salvati | Ricerche salvate */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        {/* Squadre seguite */}
+        <section className="rounded-2xl border border-[#1f2937] bg-[#111827] p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+              Squadre seguite ({favorites.teams.length})
+            </h2>
+          </div>
+          {favorites.teams.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-[#1f2937] bg-[#090d16] p-4 text-xs text-slate-400">
+              Usa la ricerca qui sopra o il menu <span className="font-bold text-slate-200">···</span> su qualsiasi partita per seguire una squadra.
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {favorites.teams.map((t) => (
+                <li
+                  key={t.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[#1f2937] bg-[#090d16] p-2.5"
+                >
+                  <Link
+                    href={`/squadre/${t.id}`}
+                    className="flex min-w-0 flex-1 items-center gap-2"
+                  >
+                    <TeamAvatar name={t.name} size="xs" />
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-bold text-[#f9fafb] hover:text-[#60a5fa]">
+                        {t.name}
+                      </p>
+                      {t.groupName && (
+                        <p className="truncate text-[10px] text-slate-400">
+                          {t.groupName}
+                        </p>
+                      )}
+                    </div>
+                  </Link>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <a
+                      href={`/api/calendar/team/${t.id}.ics`}
+                      title="Sincronizza calendario .ics"
+                      className="rounded-lg border border-[#1f2937] bg-[#111827] p-1.5 text-[#60a5fa] hover:border-[#3b82f6]"
+                    >
+                      <CalendarPlus className="h-3.5 w-3.5" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => toggleTeam(t)}
+                      aria-label={`Rimuovi ${t.name}`}
+                      className="rounded-lg p-1.5 text-[#f59e0b] hover:bg-[#1f2937]"
+                    >
+                      <Star className="h-4 w-4 fill-[#f59e0b]" />
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
           )}
         </section>
 
-        {totalCount > 0 && (
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-2 flex items-center gap-2">
-              <Bell className="h-4 w-4 text-orange-500" />
-              <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-                Notifiche e variazioni recenti
-              </h2>
-            </div>
-            {events.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Nessuna variazione recente per i tuoi preferiti.
-              </p>
-            ) : (
-              <ul className="space-y-2">
-                {events.map((ev) => (
-                  <li
-                    key={ev.id}
-                    className="flex items-center justify-between gap-2 rounded-xl bg-slate-100 px-3 py-2 text-xs dark:bg-slate-950"
-                  >
-                    <div className="min-w-0">
-                      <span className="font-bold text-slate-900 dark:text-slate-100">
-                        {ev.title}
+        {/* Gironi salvati */}
+        <section className="rounded-2xl border border-[#1f2937] bg-[#111827] p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+              <Trophy className="h-3.5 w-3.5 text-[#3b82f6]" />
+              <span>Gironi salvati ({favorites.groups.length})</span>
+            </h2>
+            <Link
+              href="/gironi"
+              className="text-[11px] font-bold text-[#60a5fa] hover:underline"
+            >
+              Sfoglia →
+            </Link>
+          </div>
+          {favorites.groups.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-[#1f2937] bg-[#090d16] p-4 text-xs text-slate-400">
+              Tocca la stellina <span className="font-bold text-[#fbbf24]">☆</span> in <span className="font-bold text-slate-200">Classifiche</span> per fissare i tuoi campionati in cima.
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {favorites.groups.map((g) => (
+                <li
+                  key={g.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[#1f2937] bg-[#090d16] p-2.5"
+                >
+                  <Link href={`/gironi/${g.id}`} className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <OrgBadge code={g.orgCode} />
+                      <span className="truncate text-xs font-bold text-[#f9fafb] hover:text-[#60a5fa]">
+                        {g.competitionName}
                       </span>
-                      <p className="truncate text-slate-600 dark:text-slate-400">
-                        {ev.subtitle}
-                      </p>
                     </div>
-                    <span className="shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
-                      {formatItalianDateTime(ev.createdAt)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-        )}
+                    <p className="mt-0.5 truncate text-[11px] text-slate-400">
+                      {g.name}
+                    </p>
+                  </Link>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <a
+                      href={`/api/calendar/group/${g.id}.ics`}
+                      title="Calendario .ics girone"
+                      className="rounded-lg border border-[#1f2937] bg-[#111827] p-1.5 text-[#60a5fa] hover:border-[#3b82f6]"
+                    >
+                      <CalendarPlus className="h-3.5 w-3.5" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(g)}
+                      aria-label={`Rimuovi ${g.name}`}
+                      className="rounded-lg p-1.5 text-[#f59e0b] hover:bg-[#1f2937]"
+                    >
+                      <Star className="h-4 w-4 fill-[#f59e0b]" />
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        {/* Ricerche salvate */}
+        <section className="rounded-2xl border border-[#1f2937] bg-[#111827] p-4">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+              <Bookmark className="h-3.5 w-3.5 text-[#f59e0b]" />
+              <span>Ricerche salvate ({savedSearches.length})</span>
+            </h2>
+          </div>
+          {savedSearches.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-[#1f2937] bg-[#090d16] p-4 text-xs text-slate-400">
+              Dal pannello <span className="font-bold text-slate-200">Filtri</span> premi <span className="font-bold text-[#fbbf24]">Salva ricerca</span> per richiamare i tuoi filtri in un tap.
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {savedSearches.map((s) => (
+                <li
+                  key={s.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[#1f2937] bg-[#090d16] px-3 py-2.5"
+                >
+                  <Link
+                    href={`/?saved=${encodeURIComponent(s.id)}`}
+                    className="truncate text-xs font-bold text-[#f9fafb] hover:text-[#60a5fa]"
+                  >
+                    {s.name}
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => deleteSavedSearch(s.id)}
+                    aria-label={`Elimina ${s.name}`}
+                    className="rounded-lg p-1 text-slate-500 hover:bg-[#1f2937] hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
       </div>
 
-      <section className="space-y-2.5 lg:col-span-8">
-        <h2 className="px-1 text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          {totalCount === 0
-            ? "Feed Preferiti"
-            : loading
-              ? "Caricamento partite..."
-              : `Partite dei tuoi preferiti (${matches.length})`}
-        </h2>
+      {/* Prossime gare & Risultati dei Preferiti */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-full border border-[#1f2937] bg-[#111827] p-0.5">
+            <button
+              type="button"
+              onClick={() => setTab("upcoming")}
+              className={`rounded-full px-3.5 py-1.5 text-xs font-extrabold transition-colors ${
+                tab === "upcoming"
+                  ? "bg-[#3b82f6] text-white"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              Prossime gare
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("recent")}
+              className={`rounded-full px-3.5 py-1.5 text-xs font-extrabold transition-colors ${
+                tab === "recent"
+                  ? "bg-[#3b82f6] text-white"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              Giocate
+            </button>
+          </div>
+          {totalCount > 0 && !loading && (
+            <span className="text-xs font-bold tabular-nums text-slate-400">
+              {matches.length} {matches.length === 1 ? "gara" : "gare"}
+            </span>
+          )}
+        </div>
+
         {totalCount === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-            Le partite delle tue squadre e gironi preferiti appariranno qui in
-            ordine cronologico.
+          <div className="rounded-2xl border border-dashed border-[#1f2937] bg-[#111827] p-10 text-center text-xs text-slate-400">
+            Segui almeno una squadra o un girone per vedere subito qui calendario e risultati.
+          </div>
+        ) : loading ? (
+          <div className="rounded-2xl border border-[#1f2937] bg-[#111827] p-8 text-center text-xs text-slate-400">
+            Caricamento partite...
+          </div>
+        ) : matches.length === 0 ? (
+          <div className="rounded-2xl border border-[#1f2937] bg-[#111827] p-8 text-center text-xs text-slate-400">
+            Nessuna gara trovata in questa scheda per i tuoi preferiti.
           </div>
         ) : (
-          <div className="space-y-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {matches.map((m) => (
-              <MatchCard key={m.id} match={m} showDate />
+              <MatchCard key={m.id} match={m} />
             ))}
           </div>
         )}

@@ -93,14 +93,93 @@ def detect_match_status(
     return "SCHEDULED"
 
 
+_FEMALE_TOKENS = {
+    "f",
+    "fem",
+    "femm",
+    "femminile",
+    "femminili",
+    "donne",
+    "allieve",
+    "ragazze",
+    "giovanissime",
+    "libere",
+    "lady",
+    "ladies",
+    "pink",
+}
+_MALE_TOKENS = {
+    "m",
+    "mas",
+    "masch",
+    "maschile",
+    "maschili",
+    "uomini",
+    "allievi",
+    "ragazzi",
+    "giovanissimi",
+    "liberi",
+}
+_COMPACT_GENDER_F_RE = re.compile(r"\b(?:u|under)\d{1,2}f\b")
+_COMPACT_GENDER_M_RE = re.compile(r"\b(?:u|under)\d{1,2}m\b")
+_PORTAL_PREFIX_RE = re.compile(
+    r"^(?:naz\.?\s*)?(?:camp\.?\s*)?(?:[a-zà-ù'\s-]+\s*-\s*)?"
+    r"(?:pvo|pallavolo(?:\s+(?:e\s+carpi\s+n|--|stagione|fase\s+\w+|solo))?)\s*(?:[-–—]+\s*)?$",
+    re.IGNORECASE,
+)
+_LEADING_PVO_RE = re.compile(
+    r"^(?:pvo\s+|(?:\d{2}\s+)(?=under\b|alliev|ragazz|open\b|misto\b))",
+    re.IGNORECASE,
+)
+_GENERIC_PREFIX_NORMS = {
+    "pvo",
+    "pallavolo",
+    "naz pvo",
+    "camp pvo",
+    "naz pallavolo",
+}
+
+
+def clean_competition_title(raw: str) -> str:
+    """Rimuove prefissi grezzi da portale (es. 'PVO / ') e normalizza abbreviazioni."""
+    text = " ".join((raw or "").split()).strip()
+    if not text:
+        return ""
+    if "/" in text:
+        parts = [p.strip() for p in text.split("/") if p.strip()]
+        while len(parts) > 1 and (
+            _PORTAL_PREFIX_RE.match(parts[0])
+            or normalize_name(parts[0]) in _GENERIC_PREFIX_NORMS
+            or normalize_name(parts[0]).startswith(("pallavolo ", "naz pvo", "camp pvo", "pvo "))
+            or normalize_name(parts[0]).endswith(" pallavolo")
+        ):
+            parts.pop(0)
+        text = " / ".join(parts)
+
+    text = _LEADING_PVO_RE.sub("", text).strip()
+    text = re.sub(r"\bFemm(?:\.|\b)", "Femminile", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bFem(?:\.|\b)", "Femminile", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bMasch(?:\.|\b)", "Maschile", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip(" -/.")
+    return text or " ".join((raw or "").split()).strip()
+
+
 def infer_gender_from_text(text: str) -> str:
     norm = normalize_name(text)
     tokens = set(norm.split())
-    if any(tok in norm for tok in ("misto", "mixed", "mista")):
+    if any(tok in norm for tok in ("misto", "mixed", "mista")) or "mix" in tokens:
         return "MIXED"
-    if any(tok in norm for tok in ("femminil", "femm", "donne", "serie af")) or "f" in tokens:
+    if (
+        tokens & _FEMALE_TOKENS
+        or any(tok in norm for tok in ("femminil", "femm", "serie af", "b1f", "b2f"))
+        or _COMPACT_GENDER_F_RE.search(norm)
+    ):
         return "F"
-    if any(tok in norm for tok in ("maschil", "masch", "uomini")) or "m" in tokens:
+    if (
+        tokens & _MALE_TOKENS
+        or any(tok in norm for tok in ("maschil", "masch", "superlega", "serie a2", "serie a3"))
+        or _COMPACT_GENDER_M_RE.search(norm)
+    ):
         return "M"
     return "MIXED"
 

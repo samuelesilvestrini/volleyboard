@@ -1,5 +1,5 @@
-import { MyTeamView } from "@/components/MyTeamView";
+import { FavoritesPageView } from "@/components/FavoritesPageView";
 
 export default function LaMiaSquadraPage() {
-  return <MyTeamView />;
+  return <FavoritesPageView />;
 }

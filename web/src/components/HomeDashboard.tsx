@@ -6,11 +6,12 @@ import {
   Bookmark,
   MapPin,
   Search,
-  Shield,
   SlidersHorizontal,
+  Star,
   X,
 } from "lucide-react";
 import { useFavorites } from "@/lib/favorites";
+import { getCategoryBucketLabel } from "@/lib/geo";
 import type {
   MatchCountsDto,
   MatchDto,
@@ -22,6 +23,7 @@ import {
   countActiveDrawerFilters,
   DEFAULT_FILTERS,
   FilterDrawer,
+  normalizeSavedFilters,
 } from "./FilterDrawer";
 import { MatchCard } from "./MatchCard";
 
@@ -37,7 +39,7 @@ function romeYmd(iso: string): string {
 function getMondayAndSundayLabel(ymd: string): { key: string; label: string } {
   const [y, m, d] = ymd.split("-").map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
-  const dow = (dt.getUTCDay() + 6) % 7; // 0 = Lun .. 6 = Dom
+  const dow = (dt.getUTCDay() + 6) % 7;
   const mon = new Date(dt.getTime() - dow * 86400_000);
   const sun = new Date(mon.getTime() + 6 * 86400_000);
 
@@ -89,27 +91,24 @@ function groupMatchesByWeek(
   return Array.from(map.values());
 }
 
-const CATEGORY_LABELS: Record<string, string> = {
-  __serie_b__: "Serie B",
-  __divisioni__: "Divisioni",
-  __open__: "Open",
-  __misto__: "Misto",
-  __giovanili__: "Giovanili",
-};
-
 export function HomeDashboard({
   initialMatches,
   initialTotal,
   initialCounts,
-  filterOptions,
 }: {
   initialMatches: MatchDto[];
   initialTotal: number;
   initialCounts: MatchCountsDto;
-  filterOptions: MatchFilterOptionsDto;
+  filterOptions?: MatchFilterOptionsDto;
 }) {
-  const { myTeam, savedSearches, saveSearch, deleteSavedSearch, hydrated } =
-    useFavorites();
+  const {
+    favorites,
+    totalCount: favoritesTotal,
+    savedSearches,
+    saveSearch,
+    deleteSavedSearch,
+    hydrated,
+  } = useFavorites();
 
   const [matches, setMatches] = useState<MatchDto[]>(initialMatches);
   const [total, setTotal] = useState<number>(initialTotal);
@@ -117,8 +116,20 @@ export function HomeDashboard({
   const [loading, setLoading] = useState(false);
 
   const [filters, setFilters] = useState<SavedSearchFilters>(DEFAULT_FILTERS);
-  const [onlyMyTeam, setOnlyMyTeam] = useState(false);
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+
+  // Applica una ricerca salvata se arrivati da /preferiti?saved=<id>
+  useEffect(() => {
+    if (!hydrated || typeof window === "undefined") return;
+    const savedId = new URLSearchParams(window.location.search).get("saved");
+    if (!savedId) return;
+    const found = savedSearches.find((s) => s.id === savedId);
+    if (found) {
+      setOnlyFavorites(false);
+      setFilters(normalizeSavedFilters(found.filters));
+    }
+  }, [hydrated, savedSearches]);
 
   const isFirstRender = useRef(true);
   useEffect(() => {
@@ -130,8 +141,12 @@ export function HomeDashboard({
     const controller = new AbortController();
     const timer = setTimeout(() => {
       setLoading(true);
+      const favTeamIds = onlyFavorites ? favorites.teams.map((t) => t.id) : [];
+      const favGroupIds = onlyFavorites ? favorites.groups.map((g) => g.id) : [];
+
       const params = buildMatchSearchParams(filters, {
-        teamIds: onlyMyTeam && myTeam ? [myTeam.id] : undefined,
+        teamIds: favTeamIds.length > 0 ? favTeamIds : undefined,
+        groupIds: favGroupIds.length > 0 ? favGroupIds : undefined,
         limit: 120,
       });
 
@@ -156,29 +171,94 @@ export function HomeDashboard({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [filters, onlyMyTeam, myTeam]);
+  }, [filters, onlyFavorites, favorites]);
 
-  // Se l'utente rimuove la propria squadra, disattiva il filtro rapido
   useEffect(() => {
-    if (!myTeam && onlyMyTeam) {
-      setOnlyMyTeam(false);
+    if (favoritesTotal === 0 && onlyFavorites) {
+      setOnlyFavorites(false);
     }
-  }, [myTeam, onlyMyTeam]);
+  }, [favoritesTotal, onlyFavorites]);
 
   const groupedWeeks = useMemo(() => groupMatchesByWeek(matches), [matches]);
-  const activeFilterCount = countActiveDrawerFilters(filters);
-
+  const activeFilterCount = countActiveDrawerFilters(filters, "matches");
   const hasAnyActiveFilter =
-    activeFilterCount > 0 || Boolean(filters.q.trim()) || onlyMyTeam;
+    activeFilterCount > 0 || Boolean(filters.q.trim()) || onlyFavorites;
+
+  // Chip filtri attivi deduplicati per etichetta (mai due badge uguali es. due "Misto")
+  const activeChips = useMemo(() => {
+    const chips: { key: string; label: string; onRemove: () => void }[] = [];
+    const seenLabels = new Set<string>();
+    const pushChip = (key: string, label: string, onRemove: () => void) => {
+      const norm = label.trim().toLowerCase();
+      if (!norm || seenLabels.has(norm)) return;
+      seenLabels.add(norm);
+      chips.push({ key, label, onRemove });
+    };
+
+    if (filters.period !== "all") {
+      const label =
+        filters.period === "this_week"
+          ? "Questa settimana"
+          : filters.period === "next_week"
+            ? "Prossima settimana"
+            : `${filters.dateFrom || "..."} → ${filters.dateTo || "..."}`;
+      pushChip("period", label, () =>
+        setFilters((f) => ({ ...f, period: "all", dateFrom: "", dateTo: "" }))
+      );
+    }
+    for (const o of filters.orgs) {
+      pushChip(`org-${o}`, o === "LEGAVOLLEY" ? "Lega Volley" : o, () =>
+        setFilters((f) => ({ ...f, orgs: f.orgs.filter((x) => x !== o) }))
+      );
+    }
+    if (filters.gender) {
+      const gLabel =
+        filters.gender === "M"
+          ? "Maschile"
+          : filters.gender === "F"
+            ? "Femminile"
+            : "Misto";
+      pushChip(`gender-${filters.gender}`, gLabel, () =>
+        setFilters((f) => ({ ...f, gender: "" }))
+      );
+    }
+    for (const c of filters.categories) {
+      pushChip(`cat-${c}`, getCategoryBucketLabel(c), () =>
+        setFilters((f) => ({
+          ...f,
+          categories: f.categories.filter((x) => x !== c),
+        }))
+      );
+    }
+    for (const r of filters.regions) {
+      pushChip(`reg-${r}`, r, () =>
+        setFilters((f) => ({ ...f, regions: f.regions.filter((x) => x !== r) }))
+      );
+    }
+    for (const t of filters.territories) {
+      pushChip(`terr-${t}`, t, () =>
+        setFilters((f) => ({
+          ...f,
+          territories: f.territories.filter((x) => x !== t),
+        }))
+      );
+    }
+    for (const ct of filters.cities) {
+      pushChip(`city-${ct}`, ct, () =>
+        setFilters((f) => ({ ...f, cities: f.cities.filter((x) => x !== ct) }))
+      );
+    }
+    return chips;
+  }, [filters]);
 
   const resetAll = () => {
     setFilters(DEFAULT_FILTERS);
-    setOnlyMyTeam(false);
+    setOnlyFavorites(false);
   };
 
   return (
-    <div className="space-y-4">
-      {/* Header Ricerca + Pulsante Filtri + Pulsante Mappa */}
+    <div className="space-y-5">
+      {/* Header Unificato: Ricerca arrotondata + Filtri + Mappa */}
       <section className="space-y-3">
         <div className="flex items-center gap-2">
           <div className="relative flex-1">
@@ -232,17 +312,16 @@ export function HomeDashboard({
           </Link>
         </div>
 
-        {/* Barra Rapida: Prossime/Giocate + La mia squadra + Ricerche salvate */}
+        {/* Controlli rapidi: Prossime | Giocate + Preferiti (nessun contatore duplicato!) */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {/* Quick segmented Prossime | Giocate */}
+          <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex rounded-full border border-[#1f2937] bg-[#111827] p-0.5">
               <button
                 type="button"
                 onClick={() =>
                   setFilters((prev) => ({ ...prev, status: "upcoming" }))
                 }
-                className={`rounded-full px-3 py-1 text-xs font-bold transition-colors ${
+                className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition-colors ${
                   filters.status === "upcoming"
                     ? "bg-[#3b82f6] text-white"
                     : "text-slate-400 hover:text-white"
@@ -255,7 +334,7 @@ export function HomeDashboard({
                 onClick={() =>
                   setFilters((prev) => ({ ...prev, status: "recent" }))
                 }
-                className={`rounded-full px-3 py-1 text-xs font-bold transition-colors ${
+                className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition-colors ${
                   filters.status === "recent"
                     ? "bg-[#3b82f6] text-white"
                     : "text-slate-400 hover:text-white"
@@ -265,131 +344,51 @@ export function HomeDashboard({
               </button>
             </div>
 
-            {/* Pillola rapida "La mia squadra" in Ambra/Oro */}
-            {hydrated && myTeam && (
+            {hydrated && favoritesTotal > 0 && (
               <button
                 type="button"
-                onClick={() => setOnlyMyTeam((prev) => !prev)}
+                onClick={() => setOnlyFavorites((prev) => !prev)}
                 className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-extrabold transition-all ${
-                  onlyMyTeam
-                    ? "border-[#f59e0b] bg-[#f59e0b] text-[#090d16] shadow-md shadow-[#f59e0b]/25"
+                  onlyFavorites
+                    ? "border-[#f59e0b] bg-[#f59e0b] text-[#090d16]"
                     : "border-[#f59e0b]/40 bg-[#f59e0b]/10 text-[#fbbf24] hover:border-[#f59e0b]"
                 }`}
               >
-                <Shield
+                <Star
                   className={`h-3.5 w-3.5 ${
-                    onlyMyTeam ? "fill-[#090d16]" : "fill-[#f59e0b]/20"
+                    onlyFavorites ? "fill-[#090d16]" : "fill-[#f59e0b]/30"
                   }`}
                 />
-                <span className="max-w-[160px] truncate">{myTeam.name}</span>
+                <span>Solo Preferiti</span>
               </button>
             )}
           </div>
 
-          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 tabular-nums">
-            {loading
-              ? "Aggiornamento..."
-              : total > matches.length
-                ? `Mostrate ${matches.length} di ${total.toLocaleString("it-IT")} gare`
-                : `${total.toLocaleString("it-IT")} gare`}
-          </span>
+          {loading ? (
+            <span className="text-xs font-semibold text-slate-400">
+              Aggiornamento...
+            </span>
+          ) : total > matches.length ? (
+            <span className="text-xs font-semibold tabular-nums text-slate-400">
+              Mostrate {matches.length} di {total.toLocaleString("it-IT")} gare
+            </span>
+          ) : null}
         </div>
 
-        {/* Chip Filtri Attivi */}
-        {hasAnyActiveFilter && (
+        {/* Chip filtri attivi (deduplicati) */}
+        {activeChips.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {filters.period !== "all" && (
+            {activeChips.map((chip) => (
               <button
+                key={chip.key}
                 type="button"
-                onClick={() =>
-                  setFilters((f) => ({
-                    ...f,
-                    period: "all",
-                    dateFrom: "",
-                    dateTo: "",
-                  }))
-                }
-                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
+                onClick={chip.onRemove}
+                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa] hover:bg-[#3b82f6]/25"
               >
-                <span>
-                  {filters.period === "this_week"
-                    ? "Questa settimana"
-                    : filters.period === "next_week"
-                      ? "Prossima settimana"
-                      : `${filters.dateFrom || "..."} → ${filters.dateTo || "..."}`}
-                </span>
-                <X className="h-3 w-3" />
-              </button>
-            )}
-
-            {filters.orgs.map((o) => (
-              <button
-                key={`chip-org-${o}`}
-                type="button"
-                onClick={() =>
-                  setFilters((f) => ({
-                    ...f,
-                    orgs: f.orgs.filter((x) => x !== o),
-                  }))
-                }
-                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
-              >
-                <span>{o === "LEGAVOLLEY" ? "Lega Volley" : o}</span>
+                <span>{chip.label}</span>
                 <X className="h-3 w-3" />
               </button>
             ))}
-
-            {filters.gender && (
-              <button
-                type="button"
-                onClick={() => setFilters((f) => ({ ...f, gender: "" }))}
-                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
-              >
-                <span>
-                  {filters.gender === "M"
-                    ? "Maschile"
-                    : filters.gender === "F"
-                      ? "Femminile"
-                      : "Misto"}
-                </span>
-                <X className="h-3 w-3" />
-              </button>
-            )}
-
-            {filters.categories.map((c) => (
-              <button
-                key={`chip-cat-${c}`}
-                type="button"
-                onClick={() =>
-                  setFilters((f) => ({
-                    ...f,
-                    categories: f.categories.filter((x) => x !== c),
-                  }))
-                }
-                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
-              >
-                <span>{CATEGORY_LABELS[c] ?? c}</span>
-                <X className="h-3 w-3" />
-              </button>
-            ))}
-
-            {filters.territories.map((t) => (
-              <button
-                key={`chip-terr-${t}`}
-                type="button"
-                onClick={() =>
-                  setFilters((f) => ({
-                    ...f,
-                    territories: f.territories.filter((x) => x !== t),
-                  }))
-                }
-                className="inline-flex items-center gap-1 rounded-full border border-[#3b82f6]/40 bg-[#3b82f6]/15 px-2.5 py-1 text-[11px] font-bold text-[#60a5fa]"
-              >
-                <span>{t}</span>
-                <X className="h-3 w-3" />
-              </button>
-            ))}
-
             <button
               type="button"
               onClick={resetAll}
@@ -400,9 +399,9 @@ export function HomeDashboard({
           </div>
         )}
 
-        {/* Ricerche salvate in localStorage */}
+        {/* Ricerche salvate */}
         {hydrated && savedSearches.length > 0 && (
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 vb-scroll">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 vb-scroll">
             <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
               <Bookmark className="h-3 w-3 text-[#f59e0b]" />
               Salvate:
@@ -410,13 +409,13 @@ export function HomeDashboard({
             {savedSearches.map((item) => (
               <div
                 key={item.id}
-                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#1f2937] bg-[#111827] pl-3 pr-1.5 py-1 text-[11px] font-semibold text-slate-200"
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#1f2937] bg-[#111827] py-1 pl-3 pr-1.5 text-[11px] font-semibold text-slate-200"
               >
                 <button
                   type="button"
                   onClick={() => {
-                    setOnlyMyTeam(false);
-                    setFilters(item.filters);
+                    setOnlyFavorites(false);
+                    setFilters(normalizeSavedFilters(item.filters));
                   }}
                   className="hover:text-[#60a5fa]"
                 >
@@ -436,14 +435,14 @@ export function HomeDashboard({
         )}
       </section>
 
-      {/* Lista Partite Raggruppata per Settimana */}
+      {/* Lista Partite in Griglia Responsive 1 / 2 / 3 colonne */}
       {groupedWeeks.length === 0 ? (
         <div className="rounded-2xl border border-[#1f2937] bg-[#111827] px-6 py-12 text-center">
           <p className="text-sm font-extrabold text-[#f9fafb]">
             Nessuna partita trovata con questi filtri
           </p>
           <p className="mt-1 text-xs text-slate-400">
-            Prova ad allargare il periodo, selezionare un altro circuito o rimuovere un filtro.
+            Prova ad allargare il periodo, cambiare genere o rimuovere un filtro geografico.
           </p>
           {hasAnyActiveFilter && (
             <button
@@ -458,10 +457,9 @@ export function HomeDashboard({
       ) : (
         <div className="space-y-6">
           {groupedWeeks.map((week) => (
-            <section key={week.key} className="space-y-2.5">
-              {/* Intestazione Settimana a Pillola Blu + Conteggio a destra */}
+            <section key={week.key} className="space-y-3">
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center rounded-full bg-[#3b82f6] px-3.5 py-1 text-[11px] font-black uppercase tracking-wider text-white shadow-sm shadow-[#3b82f6]/30">
+                <span className="inline-flex items-center rounded-full bg-[#3b82f6] px-3.5 py-1 text-[11px] font-black uppercase tracking-wider text-white shadow-sm shadow-[#3b82f6]/25">
                   {week.label}
                 </span>
                 <span className="text-xs font-bold tabular-nums text-slate-400">
@@ -470,7 +468,7 @@ export function HomeDashboard({
                 </span>
               </div>
 
-              <div className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
                 {week.items.map((m) => (
                   <MatchCard key={m.id} match={m} />
                 ))}
@@ -480,15 +478,15 @@ export function HomeDashboard({
         </div>
       )}
 
-      {/* Drawer Filtri "Zero Tendine" */}
+      {/* Drawer Filtri Unificato con Drill-Down Luogo */}
       <FilterDrawer
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         value={filters}
         onApply={(next) => setFilters(next)}
         onSaveSearch={(name, next) => saveSearch(name, next)}
-        filterOptions={filterOptions}
-        myTeamId={onlyMyTeam && myTeam ? myTeam.id : null}
+        scope="matches"
+        teamIds={onlyFavorites ? favorites.teams.map((t) => t.id) : undefined}
       />
     </div>
   );

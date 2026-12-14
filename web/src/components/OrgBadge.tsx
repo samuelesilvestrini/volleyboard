@@ -26,10 +26,23 @@ export function OrgBadge({ code }: { code: string }) {
 }
 
 export function GenderBadge({ gender }: { gender: GenderType }) {
-  const label = gender === "M" ? "M" : gender === "F" ? "F" : "MIX";
+  if (gender === "M") {
+    return (
+      <span className="inline-flex items-center rounded-md border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-sky-300">
+        M
+      </span>
+    );
+  }
+  if (gender === "F") {
+    return (
+      <span className="inline-flex items-center rounded-md border border-fuchsia-400/35 bg-fuchsia-500/15 px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-fuchsia-300">
+        F
+      </span>
+    );
+  }
   return (
-    <span className="inline-flex items-center rounded-md border border-[#1f2937] bg-[#0b101b] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-300">
-      {label}
+    <span className="inline-flex items-center rounded-md border border-violet-400/35 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-violet-300">
+      MIX
     </span>
   );
 }

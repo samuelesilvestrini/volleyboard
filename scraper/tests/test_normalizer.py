@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from volleyboard_scraper.core.normalizer import (
     build_maps_urls,
+    clean_competition_title,
     detect_match_status,
     infer_gender_from_text,
     is_bye_marker,
@@ -67,3 +68,23 @@ def test_infer_gender_and_maps_urls() -> None:
 
     fallback_urls = build_maps_urls(venue)
     assert "PalaPanini" in fallback_urls["google_maps"]
+
+
+def test_gender_inference_and_clean_competition_title() -> None:
+    assert infer_gender_from_text("PVO / Allieve") == "F"
+    assert infer_gender_from_text("PVO / Mini Allieve") == "F"
+    assert infer_gender_from_text("Ragazze Under 14") == "F"
+    assert infer_gender_from_text("Juniores F") == "F"
+    assert infer_gender_from_text("PVO / Pvo Under 13 Fem.") == "F"
+    assert infer_gender_from_text("PVO / Giovanissime") == "F"
+    assert infer_gender_from_text("PVO / Libere") == "F"
+    assert infer_gender_from_text("Allievi Under 16") == "M"
+    assert infer_gender_from_text("Ragazzi") == "M"
+    assert infer_gender_from_text("Under 15 M") == "M"
+
+    assert clean_competition_title("PVO / Allieve") == "Allieve"
+    assert clean_competition_title("Naz. PVO / Open Femm.") == "Open Femminile"
+    assert clean_competition_title("PVO / Pvo Under 13 Fem.") == "Under 13 Femminile"
+    assert clean_competition_title("PVO / 02 Under 12") == "Under 12"
+    assert clean_competition_title("PADOVA - Pallavolo / Under 14 F") == "Under 14 F"
+

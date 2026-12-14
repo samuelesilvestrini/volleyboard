@@ -259,8 +259,29 @@ export interface SavedSearchFilters {
   orgs: string[];
   gender: string;
   categories: string[];
+  regions: string[];
   territories: string[];
+  cities: string[];
   q: string;
+}
+
+export interface FacetOptionDto {
+  value: string;
+  label: string;
+  count: number;
+  orgCode?: string;
+  region?: string;
+  territory?: string;
+}
+
+export interface FilterFacetsResponseDto {
+  total: number;
+  orgs: FacetOptionDto[];
+  genders: FacetOptionDto[];
+  categories: FacetOptionDto[];
+  regions: FacetOptionDto[];
+  territories: FacetOptionDto[];
+  cities: FacetOptionDto[];
 }
 
 export interface SavedSearchItem {
