@@ -130,5 +130,7 @@ class NominatimGeocoder:
                 stats["not_found"] += 1
             else:
                 stats["error"] += 1
+            if stats["processed"] % 10 == 0:
+                session.commit()
         session.commit()
         return stats

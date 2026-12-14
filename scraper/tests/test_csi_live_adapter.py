@@ -126,3 +126,28 @@ def test_parse_edge_cases_bye_postponed_tbd_and_penalty() -> None:
     standings = scraper.parse_standings(html, group)
     assert len(standings) == 2
     assert standings[1].penalty_points == 1
+
+
+def test_parse_national_committees_and_province_mapping() -> None:
+    html = """
+    <ul class="nav nav-comitati">
+      <li><a href="/26/?j=abc">Tutti</a></li>
+      <li><a href="/26/Lombardia/Milano/">Milano</a></li>
+      <li><a href="/26/Emilia-Romagna/Modena/">Modena</a></li>
+      <li><a href="/26/Emilia-Romagna/Carpi/">Carpi</a></li>
+      <li><a href="/26/Toscana/">Toscana</a></li>
+      <li><a href="#">Altri Comitati</a></li>
+    </ul>
+    <a href="/26/Pallavolo/Lombardia/Milano/P261A1/">Match</a>
+    <a href="/26/Pallavolo/Emilia-Romagna/Modena/P262A2/">Match 2</a>
+    """
+    committees = CsiLiveScraper.parse_committees_from_html(html, season_code="26")
+    assert [c.committee_slug for c in committees] == ["Milano", "Modena", "Carpi", "Toscana"]
+    assert committees[0].province_code == "MI"
+    assert committees[0].index_url == "https://live.centrosportivoitaliano.it/26/Pallavolo/Lombardia/Milano/"
+    assert committees[2].province_code == "MO"
+    assert committees[3].index_url == "https://live.centrosportivoitaliano.it/26/Pallavolo/Toscana/"
+
+    active_slugs = CsiLiveScraper.parse_active_feed_committees_from_html(html, season_code="26")
+    assert active_slugs == {"milano", "modena"}
+

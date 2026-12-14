@@ -11,6 +11,7 @@ export async function GET(request: NextRequest) {
 
     const data = await listMapVenues({
       org: sp.get("org") || undefined,
+      territory: sp.get("territory") || undefined,
       groupId:
         Number.isFinite(parsedGroupId) && parsedGroupId > 0
           ? parsedGroupId

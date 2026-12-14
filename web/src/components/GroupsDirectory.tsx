@@ -15,16 +15,27 @@ export function GroupsDirectory({
   const { isGroupFavorite, toggleGroup } = useFavorites();
   const [query, setQuery] = useState("");
   const [orgFilter, setOrgFilter] = useState("");
+  const [territoryFilter, setTerritoryFilter] = useState("");
 
   const orgCodes = useMemo(
     () => Array.from(new Set(initialGroups.map((g) => g.organizationCode))),
     [initialGroups]
   );
 
+  const territories = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of initialGroups) {
+      if (orgFilter && g.organizationCode !== orgFilter) continue;
+      if (g.territory) set.add(g.territory);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "it"));
+  }, [initialGroups, orgFilter]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return initialGroups.filter((g) => {
       if (orgFilter && g.organizationCode !== orgFilter) return false;
+      if (territoryFilter && g.territory !== territoryFilter) return false;
       if (!q) return true;
       return (
         g.name.toLowerCase().includes(q) ||
@@ -33,7 +44,7 @@ export function GroupsDirectory({
         g.territory.toLowerCase().includes(q)
       );
     });
-  }, [initialGroups, query, orgFilter]);
+  }, [initialGroups, query, orgFilter, territoryFilter]);
 
   return (
     <div className="space-y-4">
@@ -45,7 +56,10 @@ export function GroupsDirectory({
           <div className="flex flex-wrap gap-1.5">
             <button
               type="button"
-              onClick={() => setOrgFilter("")}
+              onClick={() => {
+                setOrgFilter("");
+                setTerritoryFilter("");
+              }}
               className={`rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
                 orgFilter === ""
                   ? "bg-blue-700 text-white dark:bg-blue-600"
@@ -58,7 +72,10 @@ export function GroupsDirectory({
               <button
                 key={code}
                 type="button"
-                onClick={() => setOrgFilter(code)}
+                onClick={() => {
+                  setOrgFilter(code);
+                  setTerritoryFilter("");
+                }}
                 className={`rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
                   orgFilter === code
                     ? "bg-blue-700 text-white dark:bg-blue-600"
@@ -71,15 +88,39 @@ export function GroupsDirectory({
           </div>
         </div>
 
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filtra per campionato, categoria, territorio o girone..."
-            className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-500 dark:focus:bg-slate-950"
-          />
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div className="relative sm:col-span-2">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filtra per campionato, categoria, territorio o girone..."
+              className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-500 dark:focus:bg-slate-950"
+            />
+          </div>
+          <select
+            aria-label="Filtra gironi per territorio o comitato"
+            value={territoryFilter}
+            onChange={(e) => setTerritoryFilter(e.target.value)}
+            className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-blue-500"
+          >
+            <option
+              value=""
+              className="bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100"
+            >
+              Tutti i territori ({territories.length})
+            </option>
+            {territories.map((t) => (
+              <option
+                key={t}
+                value={t}
+                className="bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100"
+              >
+                {t}
+              </option>
+            ))}
+          </select>
         </div>
       </section>
 

@@ -224,6 +224,51 @@ function romeDateKey(date: Date): string {
   }).format(date);
 }
 
+function getRomeOffsetMs(utcDate: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Europe/Rome",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(utcDate);
+  const get = (t: string) =>
+    Number(parts.find((p) => p.type === t)?.value ?? "0");
+  const hour = get("hour") === 24 ? 0 : get("hour");
+  const asUtc = Date.UTC(
+    get("year"),
+    get("month") - 1,
+    get("day"),
+    hour,
+    get("minute"),
+    get("second")
+  );
+  return asUtc - utcDate.getTime();
+}
+
+function romeMidnightUtc(dateKeyYmd: string): Date {
+  const [y, m, d] = dateKeyYmd.split("-").map(Number);
+  const guess = new Date(Date.UTC(y, m - 1, d, 0, 0, 0));
+  const offset = getRomeOffsetMs(guess);
+  const adjusted = new Date(guess.getTime() - offset);
+  const offset2 = getRomeOffsetMs(adjusted);
+  return new Date(guess.getTime() - offset2);
+}
+
+function addDaysYmd(dateKeyYmd: string, days: number): string {
+  const [y, m, d] = dateKeyYmd.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days, 12, 0, 0));
+  return romeDateKey(dt);
+}
+
+function formatDbTimestamp(date: Date, dialect: DbDialect): Date | string {
+  if (dialect === "postgresql") return date;
+  return date.toISOString().replace("T", " ").replace("Z", "000");
+}
+
 function getNextWeekendRange(): { startKey: string; endKey: string } {
   const now = new Date();
   const weekdayStr = new Intl.DateTimeFormat("en-US", {
@@ -245,34 +290,6 @@ function getNextWeekendRange(): { startKey: string; endKey: string } {
   const start = new Date(now.getTime() + daysToFri * 86400_000);
   const end = new Date(start.getTime() + 3 * 86400_000);
   return { startKey: romeDateKey(start), endKey: romeDateKey(end) };
-}
-
-function matchesTimeBucket(match: MatchDto, statusFilter?: string): boolean {
-  if (!statusFilter || statusFilter === "all") return true;
-  if (statusFilter === "today") {
-    if (!match.matchDate) return false;
-    return romeDateKey(new Date(match.matchDate)) === romeDateKey(new Date());
-  }
-  if (statusFilter === "weekend") {
-    if (!match.matchDate) return false;
-    const { startKey, endKey } = getNextWeekendRange();
-    const key = romeDateKey(new Date(match.matchDate));
-    return key >= startKey && key <= endKey;
-  }
-  if (statusFilter === "recent") {
-    return match.status === "FINISHED";
-  }
-  if (statusFilter === "upcoming") {
-    return match.status === "SCHEDULED" || match.status === "LIVE";
-  }
-  if (statusFilter === "postponed_tbd") {
-    return (
-      match.status === "POSTPONED" ||
-      match.status === "TBD" ||
-      match.isBye
-    );
-  }
-  return match.status === statusFilter.toUpperCase();
 }
 
 export async function getHealthStats(): Promise<{
@@ -322,7 +339,7 @@ export async function getHealthStats(): Promise<{
 }
 
 const DEFAULT_FEDERATIONS: { code: string; name: string }[] = [
-  { code: "CSI", name: "Comitato di Modena" },
+  { code: "CSI", name: "Centro Sportivo Italiano" },
   { code: "FIPAV", name: "Federazione Italiana Pallavolo" },
   { code: "LEGAVOLLEY", name: "Lega Pallavolo Serie A" },
 ];
@@ -454,99 +471,149 @@ export async function listMatches(
     )`);
   }
 
-  const sql = `
-    ${MATCH_SELECT}
-    WHERE ${clauses.join(" AND ")}
-    ORDER BY
-      CASE WHEN m.status = 'LIVE' THEN 0 WHEN m.match_date IS NULL THEN 2 ELSE 1 END ASC,
-      m.match_date ASC,
-      m.round_number ASC,
-      m.id ASC
+  const todayKey = romeDateKey(new Date());
+  const todayStart = formatDbTimestamp(romeMidnightUtc(todayKey), db.dialect);
+  const todayEnd = formatDbTimestamp(
+    romeMidnightUtc(addDaysYmd(todayKey, 1)),
+    db.dialect
+  );
+  const { startKey: wkStartKey, endKey: wkEndKey } = getNextWeekendRange();
+  const wkStart = formatDbTimestamp(romeMidnightUtc(wkStartKey), db.dialect);
+  const wkEnd = formatDbTimestamp(
+    romeMidnightUtc(addDaysYmd(wkEndKey, 1)),
+    db.dialect
+  );
+
+  const baseWhere = clauses.join(" AND ");
+  const baseJoins = `
+    FROM matches m
+    JOIN groups g ON g.id = m.group_id
+    JOIN competitions c ON c.id = g.competition_id
+    JOIN organizations o ON o.id = c.organization_id
+    JOIN seasons s ON s.id = c.season_id
+    JOIN teams ht ON ht.id = m.home_team_id
+    LEFT JOIN teams at ON at.id = m.away_team_id
+    LEFT JOIN venues v ON v.id = m.venue_id
   `;
 
-  const [rows, filterOptions] = await Promise.all([
-    db.query<Record<string, unknown>>(sql, params),
+  // 1. Aggregazione conteggi reali direttamente in SQL (senza caricare decine di migliaia di righe)
+  const countParams = [...params];
+  const pushCountParam = (val: unknown): string => {
+    countParams.push(val);
+    return `$${countParams.length}`;
+  };
+  const pTodayStart = pushCountParam(todayStart);
+  const pTodayEnd = pushCountParam(todayEnd);
+  const pWkStart = pushCountParam(wkStart);
+  const pWkEnd = pushCountParam(wkEnd);
+  const pTrue = pushCountParam(true);
+
+  const countsSql = `
+    SELECT
+      COUNT(*) AS all_count,
+      COALESCE(SUM(CASE WHEN m.match_date >= ${pTodayStart} AND m.match_date < ${pTodayEnd} THEN 1 ELSE 0 END), 0) AS today_count,
+      COALESCE(SUM(CASE WHEN m.match_date >= ${pWkStart} AND m.match_date < ${pWkEnd} THEN 1 ELSE 0 END), 0) AS weekend_count,
+      COALESCE(SUM(CASE WHEN m.status IN ('SCHEDULED', 'LIVE') THEN 1 ELSE 0 END), 0) AS upcoming_count,
+      COALESCE(SUM(CASE WHEN m.status = 'FINISHED' THEN 1 ELSE 0 END), 0) AS recent_count,
+      COALESCE(SUM(CASE WHEN m.status IN ('POSTPONED', 'TBD') OR m.is_bye = ${pTrue} THEN 1 ELSE 0 END), 0) AS postponed_tbd_count
+    ${baseJoins}
+    WHERE ${baseWhere}
+  `;
+
+  // 2. Query paginata con filtro stato + ORDER BY + LIMIT in SQL
+  const listClauses = [...clauses];
+  const listParams = [...params];
+  const pushListParam = (val: unknown): string => {
+    listParams.push(val);
+    return `$${listParams.length}`;
+  };
+
+  const statusKey = (filters.status || "all").toLowerCase();
+  if (statusKey === "today") {
+    const s1 = pushListParam(todayStart);
+    const s2 = pushListParam(todayEnd);
+    listClauses.push(`m.match_date >= ${s1} AND m.match_date < ${s2}`);
+  } else if (statusKey === "weekend") {
+    const s1 = pushListParam(wkStart);
+    const s2 = pushListParam(wkEnd);
+    listClauses.push(`m.match_date >= ${s1} AND m.match_date < ${s2}`);
+  } else if (statusKey === "recent") {
+    listClauses.push(`m.status = 'FINISHED'`);
+  } else if (statusKey === "upcoming") {
+    listClauses.push(`m.status IN ('SCHEDULED', 'LIVE')`);
+  } else if (statusKey === "postponed_tbd") {
+    const tVal = pushListParam(true);
+    listClauses.push(`(m.status IN ('POSTPONED', 'TBD') OR m.is_bye = ${tVal})`);
+  } else if (statusKey !== "all") {
+    listClauses.push(`m.status = ${pushListParam(statusKey.toUpperCase())}`);
+  }
+
+  let orderBySql: string;
+  if (statusKey === "recent") {
+    orderBySql = `
+      CASE WHEN m.match_date IS NULL THEN 1 ELSE 0 END ASC,
+      m.match_date DESC,
+      m.id DESC
+    `;
+  } else if (statusKey === "all") {
+    orderBySql = `
+      CASE
+        WHEN m.status = 'LIVE' THEN 0
+        WHEN m.status = 'SCHEDULED' THEN 1
+        WHEN m.status = 'FINISHED' THEN 2
+        ELSE 3
+      END ASC,
+      CASE WHEN m.match_date IS NULL THEN 1 ELSE 0 END ASC,
+      CASE WHEN m.status != 'FINISHED' THEN m.match_date END ASC,
+      CASE WHEN m.status = 'FINISHED' THEN m.match_date END DESC,
+      m.id ASC
+    `;
+  } else {
+    orderBySql = `
+      CASE WHEN m.status = 'LIVE' THEN 0 ELSE 1 END ASC,
+      CASE WHEN m.match_date IS NULL THEN 1 ELSE 0 END ASC,
+      m.match_date ASC,
+      m.id ASC
+    `;
+  }
+
+  const limit = filters.limit && filters.limit > 0 ? filters.limit : 100;
+  const pLimit = pushListParam(limit);
+
+  const listSql = `
+    ${MATCH_SELECT}
+    WHERE ${listClauses.join(" AND ")}
+    ORDER BY ${orderBySql}
+    LIMIT ${pLimit}
+  `;
+
+  const [countRows, rows, filterOptions] = await Promise.all([
+    db.query<Record<string, unknown>>(countsSql, countParams),
+    db.query<Record<string, unknown>>(listSql, listParams),
     getMatchFilterOptions(),
   ]);
 
-  const allMapped = rows.map(mapMatchRow);
-
+  const cRow = countRows[0] ?? {};
   const counts: MatchCountsDto = {
-    all: allMapped.length,
-    today: 0,
-    upcoming: 0,
-    recent: 0,
-    postponedTbd: 0,
-    weekend: 0,
-  };
-  const todayKey = romeDateKey(new Date());
-  const { startKey: wkStart, endKey: wkEnd } = getNextWeekendRange();
-
-  for (const m of allMapped) {
-    if (m.matchDate) {
-      const mKey = romeDateKey(new Date(m.matchDate));
-      if (mKey === todayKey) counts.today++;
-      if (mKey >= wkStart && mKey <= wkEnd) counts.weekend++;
-    }
-    if (m.status === "SCHEDULED" || m.status === "LIVE") {
-      counts.upcoming++;
-    } else if (m.status === "FINISHED") {
-      counts.recent++;
-    } else if (m.status === "POSTPONED" || m.status === "TBD" || m.isBye) {
-      counts.postponedTbd++;
-    }
-  }
-
-  const filtered = allMapped.filter((m) => matchesTimeBucket(m, filters.status));
-  const statusKey = (filters.status || "all").toLowerCase();
-  const timeOf = (m: MatchDto, fallback: number): number => {
-    if (!m.matchDate) return fallback;
-    const t = new Date(m.matchDate).getTime();
-    return Number.isNaN(t) ? fallback : t;
-  };
-  const statusRank = (m: MatchDto): number => {
-    if (m.status === "LIVE") return 0;
-    if (m.status === "SCHEDULED") return 1;
-    if (m.status === "FINISHED") return 2;
-    return 3;
+    all: toNum(cRow.all_count),
+    today: toNum(cRow.today_count),
+    upcoming: toNum(cRow.upcoming_count),
+    recent: toNum(cRow.recent_count),
+    postponedTbd: toNum(cRow.postponed_tbd_count),
+    weekend: toNum(cRow.weekend_count),
   };
 
-  const ordered = [...filtered].sort((a, b) => {
-    if (statusKey === "recent") {
-      const ta = timeOf(a, Number.NEGATIVE_INFINITY);
-      const tb = timeOf(b, Number.NEGATIVE_INFINITY);
-      if (tb !== ta) return tb - ta;
-      return b.id - a.id;
-    }
-    if (statusKey === "all") {
-      const ra = statusRank(a);
-      const rb = statusRank(b);
-      if (ra !== rb) return ra - rb;
-      if (ra === 2) {
-        const ta = timeOf(a, Number.NEGATIVE_INFINITY);
-        const tb = timeOf(b, Number.NEGATIVE_INFINITY);
-        if (tb !== ta) return tb - ta;
-        return b.id - a.id;
-      }
-      const ta = timeOf(a, Number.POSITIVE_INFINITY);
-      const tb = timeOf(b, Number.POSITIVE_INFINITY);
-      if (ta !== tb) return ta - tb;
-      return a.id - b.id;
-    }
-    const la = a.status === "LIVE" ? 0 : 1;
-    const lb = b.status === "LIVE" ? 0 : 1;
-    if (la !== lb) return la - lb;
-    const ta = timeOf(a, Number.POSITIVE_INFINITY);
-    const tb = timeOf(b, Number.POSITIVE_INFINITY);
-    if (ta !== tb) return ta - tb;
-    return a.id - b.id;
-  });
-
-  const limit = filters.limit && filters.limit > 0 ? filters.limit : 100;
+  let total = counts.all;
+  if (statusKey === "today") total = counts.today;
+  else if (statusKey === "weekend") total = counts.weekend;
+  else if (statusKey === "recent") total = counts.recent;
+  else if (statusKey === "upcoming") total = counts.upcoming;
+  else if (statusKey === "postponed_tbd") total = counts.postponedTbd;
+  else if (statusKey !== "all") total = rows.length;
 
   return {
-    matches: ordered.slice(0, limit),
-    total: ordered.length,
+    matches: rows.map(mapMatchRow),
+    total,
     counts,
     filterOptions,
   };
@@ -602,14 +669,24 @@ export async function listGroups(filters: {
       o.name AS organization_name,
       o.territory,
       s.label AS season_label,
-      (SELECT COUNT(*) FROM matches m WHERE m.group_id = g.id) AS matches_count,
-      (SELECT COUNT(*) FROM standings st WHERE st.group_id = g.id) AS teams_count
+      COALESCE(mc.matches_count, 0) AS matches_count,
+      COALESCE(sc.teams_count, 0) AS teams_count
     FROM groups g
     JOIN competitions c ON c.id = g.competition_id
     JOIN organizations o ON o.id = c.organization_id
     JOIN seasons s ON s.id = c.season_id
+    LEFT JOIN (
+      SELECT group_id, COUNT(*) AS matches_count
+      FROM matches
+      GROUP BY group_id
+    ) mc ON mc.group_id = g.id
+    LEFT JOIN (
+      SELECT group_id, COUNT(*) AS teams_count
+      FROM standings
+      GROUP BY group_id
+    ) sc ON sc.group_id = g.id
     WHERE ${clauses.join(" AND ")}
-    ORDER BY o.code ASC, c.name ASC, g.name ASC
+    ORDER BY o.code ASC, o.territory ASC, c.name ASC, g.name ASC
     `,
     params
   );
@@ -1090,6 +1167,7 @@ export async function listNotifications(options: {
 
 export async function listMapVenues(filters: {
   org?: string;
+  territory?: string;
   groupId?: number;
   q?: string;
 } = {}): Promise<MapVenuesResponseDto> {
@@ -1105,6 +1183,9 @@ export async function listMapVenues(filters: {
   if (filters.org) {
     clauses.push(`UPPER(o.code) = UPPER(${pushParam(filters.org)})`);
   }
+  if (filters.territory) {
+    clauses.push(`LOWER(o.territory) = LOWER(${pushParam(filters.territory)})`);
+  }
   if (filters.groupId && filters.groupId > 0) {
     clauses.push(`m.group_id = ${pushParam(filters.groupId)}`);
   }
@@ -1115,10 +1196,25 @@ export async function listMapVenues(filters: {
       OR LOWER(COALESCE(v.city, '')) LIKE ${like}
       OR LOWER(COALESCE(v.address, '')) LIKE ${like}
       OR LOWER(COALESCE(v.province, '')) LIKE ${like}
+      OR LOWER(o.territory) LIKE ${like}
     )`);
   }
 
-  const [rows, groups] = await Promise.all([
+  const baseWhere = clauses.join(" AND ");
+  const [totalVenueRows, rows, groups] = await Promise.all([
+    db.query<Record<string, unknown>>(
+      `
+      SELECT COUNT(DISTINCT m.venue_id) AS total_venues
+      FROM matches m
+      JOIN venues v ON v.id = m.venue_id
+      JOIN groups g ON g.id = m.group_id
+      JOIN competitions c ON c.id = g.competition_id
+      JOIN organizations o ON o.id = c.organization_id
+      JOIN seasons s ON s.id = c.season_id
+      WHERE ${baseWhere}
+      `,
+      params
+    ),
     db.query<Record<string, unknown>>(
       `
       SELECT
@@ -1149,7 +1245,9 @@ export async function listMapVenues(filters: {
       JOIN seasons s ON s.id = c.season_id
       JOIN teams ht ON ht.id = m.home_team_id
       LEFT JOIN teams at ON at.id = m.away_team_id
-      WHERE ${clauses.join(" AND ")}
+      WHERE ${baseWhere}
+        AND v.lat IS NOT NULL
+        AND v.lng IS NOT NULL
       ORDER BY
         CASE WHEN m.match_date IS NULL THEN 1 ELSE 0 END ASC,
         m.match_date ASC,
@@ -1157,7 +1255,7 @@ export async function listMapVenues(filters: {
       `,
       params
     ),
-    listGroups({ org: filters.org }),
+    listGroups({ org: filters.org, territory: filters.territory }),
   ]);
 
   interface VenueAccumulator {
@@ -1222,7 +1320,7 @@ export async function listMapVenues(filters: {
     }
   }
 
-  const totalVenues = venueMap.size;
+  const totalVenues = toNum(totalVenueRows[0]?.total_venues ?? venueMap.size);
   const mappedVenues: MapVenueDto[] = [];
   const activeOrgFilter = filters.org?.trim().toUpperCase();
 

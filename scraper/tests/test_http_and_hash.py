@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 
 from volleyboard_scraper.core.base_scraper import BaseScraper
-from volleyboard_scraper.core.http_client import RateLimitedHttpClient, compute_content_hash
+from volleyboard_scraper.core.http_client import (
+    AsyncRateLimitedHttpClient,
+    RateLimitedHttpClient,
+    compute_content_hash,
+)
 
 
 class FakeClock:
@@ -88,4 +94,38 @@ def test_rate_limiter_retries_on_429() -> None:
     assert response.status_code == 200
     assert response.text == "ok"
     assert clock.sleeps == [4.0, 1.5, 20.0, 1.5]
+
+
+def test_async_rate_limiter_retries_on_429_with_shared_cooldown() -> None:
+    clock = FakeClock(10.0)
+    calls = 0
+
+    async def fake_sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"}, text="limit")
+        return httpx.Response(200, text="ok-async")
+
+    async def _run() -> None:
+        transport = httpx.MockTransport(handler)
+        async with AsyncRateLimitedHttpClient(
+            user_agent="VolleyBoardTest/1.0",
+            min_delay_seconds=1.0,
+            max_concurrency=2,
+            transport=transport,
+            clock=clock,
+            sleeper=fake_sleep,
+        ) as client:
+            r1 = await client.get("https://live.centrosportivoitaliano.it/26/Pallavolo/")
+            assert r1.status_code == 200
+            assert r1.text == "ok-async"
+
+    asyncio.run(_run())
+    assert calls == 2
+    assert any(s >= 3.0 for s in clock.sleeps)
+
 

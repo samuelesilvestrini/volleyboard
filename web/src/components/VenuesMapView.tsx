@@ -232,6 +232,7 @@ export function VenuesMapView({
   const [loading, setLoading] = useState(false);
 
   const [org, setOrg] = useState("");
+  const [territory, setTerritory] = useState("");
   const [groupId, setGroupId] = useState("");
   const [query, setQuery] = useState("");
   const [selectedVenueId, setSelectedVenueId] = useState<number | null>(null);
@@ -249,6 +250,7 @@ export function VenuesMapView({
       setLoading(true);
       const params = new URLSearchParams();
       if (org) params.set("org", org);
+      if (territory) params.set("territory", territory);
       if (groupId) params.set("groupId", groupId);
       if (query.trim()) params.set("q", query.trim());
 
@@ -270,7 +272,7 @@ export function VenuesMapView({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [org, groupId, query]);
+  }, [org, territory, groupId, query]);
 
   const selectedVenue = useMemo(
     () => data.venues.find((v) => v.id === selectedVenueId) ?? null,
@@ -282,8 +284,14 @@ export function VenuesMapView({
     setGroupId("");
   };
 
+  const handleTerritoryChange = (nextTerritory: string) => {
+    setTerritory(nextTerritory);
+    setGroupId("");
+  };
+
   const resetFilters = () => {
     setOrg("");
+    setTerritory("");
     setGroupId("");
     setQuery("");
   };
@@ -325,7 +333,7 @@ export function VenuesMapView({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <div className="relative">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
@@ -364,6 +372,22 @@ export function VenuesMapView({
           </select>
 
           <select
+            aria-label="Filtra palestre per territorio o comitato"
+            value={territory}
+            onChange={(e) => handleTerritoryChange(e.target.value)}
+            className={SELECT_CLASSES}
+          >
+            <option value="" className={OPTION_CLASSES}>
+              Tutti i territori ({filterOptions.territories.length})
+            </option>
+            {filterOptions.territories.map((t) => (
+              <option key={t} value={t} className={OPTION_CLASSES}>
+                {t}
+              </option>
+            ))}
+          </select>
+
+          <select
             aria-label="Filtra palestre per girone"
             value={groupId}
             onChange={(e) => setGroupId(e.target.value)}
@@ -381,7 +405,7 @@ export function VenuesMapView({
           </select>
         </div>
 
-        {(org || groupId || query) && (
+        {(org || territory || groupId || query) && (
           <div className="flex justify-end">
             <button
               type="button"

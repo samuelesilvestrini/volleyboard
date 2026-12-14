@@ -15,7 +15,7 @@ import { OrgBadge } from "./OrgBadge";
 import { TeamAvatar } from "./TeamAvatar";
 
 const DEFAULT_ORGS = [
-  { code: "CSI", fallbackLabel: "Comitato di Modena" },
+  { code: "CSI", fallbackLabel: "Centro Sportivo Italiano" },
   { code: "FIPAV", fallbackLabel: "Federazione Italiana Pallavolo" },
   { code: "LEGAVOLLEY", fallbackLabel: "Lega Pallavolo Serie A" },
 ];

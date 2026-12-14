@@ -256,3 +256,72 @@ def test_normalize_database_url_and_match_indexes() -> None:
     assert expected.issubset(match_indexes)
 
 
+def test_get_csi_territories_with_matches_in_window() -> None:
+    from volleyboard_scraper.db.repository import get_csi_territories_with_matches_in_window
+
+    session_factory = _create_memory_session_factory()
+    now = datetime(2026, 12, 14, 18, 0, tzinfo=UTC)
+    with session_factory() as session:
+        g_modena = ScrapedGroup(
+            organization_code="CSI",
+            organization_name="CSI Modena",
+            territory="Modena",
+            season_label="2026-2027",
+            competition_name="Open",
+            category="Open",
+            gender="MIXED",
+            group_name="Girone A",
+            source_url="https://live.centrosportivoitaliano.it/26/Pallavolo/ER/Modena/C1/G1/",
+        )
+        g_milano = ScrapedGroup(
+            organization_code="CSI",
+            organization_name="CSI Milano",
+            territory="Milano",
+            season_label="2026-2027",
+            competition_name="Open",
+            category="Open",
+            gender="MIXED",
+            group_name="Girone B",
+            source_url="https://live.centrosportivoitaliano.it/26/Pallavolo/Lombardia/Milano/C2/G2/",
+        )
+        save_group_scrape_result(
+            session,
+            GroupScrapeResult(
+                group=g_modena,
+                content_hash="h1",
+                matches=[
+                    ScrapedMatch(
+                        source_match_id="m1",
+                        match_date=now + timedelta(days=2),
+                        home_team="A",
+                        away_team="B",
+                        status="SCHEDULED",
+                    )
+                ],
+                standings=[],
+            ),
+        )
+        save_group_scrape_result(
+            session,
+            GroupScrapeResult(
+                group=g_milano,
+                content_hash="h2",
+                matches=[
+                    ScrapedMatch(
+                        source_match_id="m2",
+                        match_date=now + timedelta(days=25),
+                        home_team="C",
+                        away_team="D",
+                        status="SCHEDULED",
+                    )
+                ],
+                standings=[],
+            ),
+        )
+        active = get_csi_territories_with_matches_in_window(
+            session, days_back=1, days_ahead=7, now=now
+        )
+        assert active == {"Modena"}
+
+
+

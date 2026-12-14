@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -8,7 +9,7 @@ from zoneinfo import ZoneInfo
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 from volleyboard_scraper.core.base_scraper import BaseScraper
-from volleyboard_scraper.core.http_client import RateLimitedHttpClient
+from volleyboard_scraper.core.http_client import AsyncRateLimitedHttpClient, RateLimitedHttpClient
 from volleyboard_scraper.core.normalizer import (
     detect_match_status,
     infer_gender_from_text,
@@ -39,6 +40,146 @@ _ROUND_NUM_RE = re.compile(r"(\d+)")
 _GROUP_ID_RE = re.compile(r"/(C\d+/G\d+)")
 _MATCH_ID_RE = re.compile(r"/([A-Za-z0-9_-]+)/?$")
 _PENALTY_NOTE_RE = re.compile(r"(-?\d+)\s*(?:pt\.?\s*)?pen", re.IGNORECASE)
+
+CSI_COMMITTEE_PROVINCE_MAP: dict[str, str] = {
+    "acireale": "CT",
+    "agrigento": "AG",
+    "alba": "CN",
+    "alessandria": "AL",
+    "ancona": "AN",
+    "aosta": "AO",
+    "arezzo": "AR",
+    "ascoli-piceno": "AP",
+    "asti": "AT",
+    "avellino": "AV",
+    "bari": "BA",
+    "barletta-a-t": "BT",
+    "belluno": "BL",
+    "benevento": "BN",
+    "bergamo": "BG",
+    "biella": "BI",
+    "bologna": "BO",
+    "bolzano": "BZ",
+    "brescia": "BS",
+    "brindisi": "BR",
+    "cagliari": "CA",
+    "caltagirone": "CT",
+    "caltanissetta": "CL",
+    "campobasso": "CB",
+    "carpi": "MO",
+    "caserta": "CE",
+    "cassino": "FR",
+    "catania": "CT",
+    "catanzaro": "CZ",
+    "cava-dei-tirreni": "SA",
+    "cesena": "FC",
+    "chieti": "CH",
+    "como": "CO",
+    "cosenza": "CS",
+    "crema": "CR",
+    "cremona": "CR",
+    "crotone": "KR",
+    "cuneo": "CN",
+    "enna": "EN",
+    "faenza": "RA",
+    "fermo": "FM",
+    "ferrara": "FE",
+    "firenze": "FI",
+    "foggia": "FG",
+    "forli": "FC",
+    "frosinone": "FR",
+    "genova": "GE",
+    "gorizia": "GO",
+    "grosseto": "GR",
+    "gubbio": "PG",
+    "imola": "BO",
+    "imperia": "IM",
+    "isernia": "IS",
+    "l-aquila": "AQ",
+    "la-spezia": "SP",
+    "lanciano-ortona": "CH",
+    "latina": "LT",
+    "lecce": "LE",
+    "lecco": "LC",
+    "legnago": "VR",
+    "livorno": "LI",
+    "lodi": "LO",
+    "lucca": "LU",
+    "macerata": "MC",
+    "mantova": "MN",
+    "massa-carrara": "MS",
+    "matera": "MT",
+    "melfi": "PZ",
+    "messina": "ME",
+    "milano": "MI",
+    "modena": "MO",
+    "monza": "MB",
+    "napoli": "NA",
+    "novara": "NO",
+    "nuoro": "NU",
+    "oristano": "OR",
+    "ostuni": "BR",
+    "padova": "PD",
+    "palermo": "PA",
+    "parma": "PR",
+    "pavia": "PV",
+    "perugia": "PG",
+    "pesaro-urbino": "PU",
+    "pescara": "PE",
+    "piacenza": "PC",
+    "pisa": "PI",
+    "pistoia": "PT",
+    "pordenone": "PN",
+    "potenza": "PZ",
+    "prato": "PO",
+    "ragusa": "RG",
+    "ravenna": "RA",
+    "reggio-calabria": "RC",
+    "reggio-emilia": "RE",
+    "rieti": "RI",
+    "rimini": "RN",
+    "roma": "RM",
+    "rovigo": "RO",
+    "salerno": "SA",
+    "sassari": "SS",
+    "savona": "SV",
+    "siena": "SI",
+    "siracusa": "SR",
+    "sondrio": "SO",
+    "subalpino": "TO",
+    "taranto": "TA",
+    "teramo": "TE",
+    "terni": "TR",
+    "torino": "TO",
+    "trapani": "TP",
+    "trento": "TN",
+    "treviso": "TV",
+    "trieste": "TS",
+    "udine": "UD",
+    "vallecamonica": "BS",
+    "varese": "VA",
+    "venezia": "VE",
+    "verbania": "VB",
+    "vercelli": "VC",
+    "verona": "VR",
+    "vibo-valentia": "VV",
+    "vicenza": "VI",
+    "viterbo": "VT",
+}
+
+
+@dataclass(frozen=True)
+class CsiCommittee:
+    region_slug: str
+    region_name: str
+    committee_slug: str
+    committee_name: str
+    province_code: str | None
+    index_url: str
+
+
+def resolve_csi_province(committee_slug: str) -> str | None:
+    return CSI_COMMITTEE_PROVINCE_MAP.get(committee_slug.strip().lower())
 
 
 def _canonical_url(base_url: str, href: str) -> str:
@@ -156,7 +297,7 @@ class CsiLiveScraper(BaseScraper):
 
     def __init__(
         self,
-        http_client: RateLimitedHttpClient,
+        http_client: RateLimitedHttpClient | None = None,
         *,
         committee_slug: str = "Modena",
         committee_name: str | None = None,
@@ -164,21 +305,149 @@ class CsiLiveScraper(BaseScraper):
         discipline_slug: str = "Pallavolo",
         season_code: str = "26",
         base_url: str = "https://live.centrosportivoitaliano.it",
+        province_code: str | None = None,
+        index_url_override: str | None = None,
     ) -> None:
-        super().__init__(http_client)
+        if http_client is not None:
+            super().__init__(http_client)
+        else:
+            self.http_client = None  # type: ignore[assignment]
         self.committee_slug = committee_slug.strip("/")
-        self.committee_name = committee_name or f"CSI {self.committee_slug.replace('-', ' ')}"
+        display_territory = (committee_name or self.committee_slug.replace("-", " ")).strip()
+        if display_territory.lower().startswith("csi "):
+            display_territory = display_territory[4:].strip()
+        self.territory_name = display_territory
+        self.committee_name = f"CSI {display_territory}"
         self.region_slug = region_slug.strip("/")
         self.discipline_slug = discipline_slug.strip("/")
         self.season_code = season_code.strip("/")
         self.base_url = base_url.rstrip("/")
+        self.province_code = province_code or resolve_csi_province(self.committee_slug)
+        self._index_url_override = index_url_override
 
     @property
     def index_url(self) -> str:
+        if self._index_url_override:
+            return self._index_url_override
         return (
             f"{self.base_url}/{self.season_code}/{self.discipline_slug}/"
             f"{self.region_slug}/{self.committee_slug}/"
         )
+
+    @classmethod
+    def parse_committees_from_html(
+        cls,
+        raw_html: str,
+        *,
+        season_code: str = "26",
+        discipline_slug: str = "Pallavolo",
+        base_url: str = "https://live.centrosportivoitaliano.it",
+    ) -> list[CsiCommittee]:
+        tree = LexborHTMLParser(raw_html)
+        base = base_url.rstrip("/")
+        nav = tree.css_first("ul.nav-comitati")
+        links = nav.css("a") if nav is not None else tree.css("nav a")
+
+        seen_urls: set[str] = set()
+        committees: list[CsiCommittee] = []
+        for a in links:
+            href = (a.attributes.get("href") or "").strip()
+            if not href or href.startswith("#") or "?" in href:
+                continue
+            path = urlsplit(urljoin(base, href)).path
+            parts = [p for p in path.split("/") if p]
+            if len(parts) < 2 or parts[0] != season_code:
+                continue
+
+            # Ignora eventuali link che contengono già la disciplina o gare
+            if parts[1].lower() == discipline_slug.lower():
+                continue
+
+            label = " ".join(a.text(separator=" ", strip=True).split())
+            if not label or label.lower() in {"tutti", "altri comitati"}:
+                continue
+
+            if len(parts) == 3:
+                region_slug, committee_slug = parts[1], parts[2]
+                idx_url = f"{base}/{season_code}/{discipline_slug}/{region_slug}/{committee_slug}/"
+            elif len(parts) == 2:
+                region_slug = parts[1]
+                committee_slug = parts[1]
+                idx_url = f"{base}/{season_code}/{discipline_slug}/{region_slug}/"
+            else:
+                continue
+
+            if idx_url in seen_urls:
+                continue
+            seen_urls.add(idx_url)
+
+            committees.append(
+                CsiCommittee(
+                    region_slug=region_slug,
+                    region_name=region_slug.replace("-", " "),
+                    committee_slug=committee_slug,
+                    committee_name=label,
+                    province_code=resolve_csi_province(committee_slug),
+                    index_url=idx_url,
+                )
+            )
+        return committees
+
+    @classmethod
+    def parse_active_feed_committees_from_html(
+        cls,
+        raw_html: str,
+        *,
+        season_code: str = "26",
+        discipline_slug: str = "Pallavolo",
+    ) -> set[str]:
+        pattern = re.compile(
+            rf"/{re.escape(season_code)}/{re.escape(discipline_slug)}/"
+            r"[A-Za-z0-9_-]+/([A-Za-z0-9_-]+)/"
+        )
+        return {slug.lower() for slug in pattern.findall(raw_html)}
+
+    @classmethod
+    def discover_committees(
+        cls,
+        http_client: RateLimitedHttpClient,
+        *,
+        season_code: str = "26",
+        discipline_slug: str = "Pallavolo",
+        base_url: str = "https://live.centrosportivoitaliano.it",
+    ) -> list[CsiCommittee]:
+        url = f"{base_url.rstrip('/')}/{season_code}/{discipline_slug}/"
+        html = http_client.get(url).text
+        return cls.parse_committees_from_html(
+            html,
+            season_code=season_code,
+            discipline_slug=discipline_slug,
+            base_url=base_url,
+        )
+
+    @classmethod
+    async def discover_committees_async(
+        cls,
+        http_client: AsyncRateLimitedHttpClient,
+        *,
+        season_code: str = "26",
+        discipline_slug: str = "Pallavolo",
+        base_url: str = "https://live.centrosportivoitaliano.it",
+    ) -> tuple[list[CsiCommittee], set[str]]:
+        url = f"{base_url.rstrip('/')}/{season_code}/{discipline_slug}/"
+        html = (await http_client.get(url)).text
+        committees = cls.parse_committees_from_html(
+            html,
+            season_code=season_code,
+            discipline_slug=discipline_slug,
+            base_url=base_url,
+        )
+        active_feed_slugs = cls.parse_active_feed_committees_from_html(
+            html,
+            season_code=season_code,
+            discipline_slug=discipline_slug,
+        )
+        return committees, active_feed_slugs
 
     def fetch_groups(self, *, raw_html: str | None = None) -> list[ScrapedGroup]:
         html = raw_html
@@ -187,7 +456,7 @@ class CsiLiveScraper(BaseScraper):
 
         tree = LexborHTMLParser(html)
         season_label = _season_label_from_code(self.season_code)
-        territory = self.committee_slug.replace("-", " ")
+        territory = self.territory_name
 
         seen_urls: set[str] = set()
         groups: list[ScrapedGroup] = []
@@ -249,6 +518,8 @@ class CsiLiveScraper(BaseScraper):
 
         tooltip = card.attributes.get("data-bs-title") or card.attributes.get("title")
         venue, match_number = _parse_venue_tooltip(tooltip)
+        if venue is not None and not venue.province and self.province_code:
+            venue.province = self.province_code
 
         direct_divs = [
             child

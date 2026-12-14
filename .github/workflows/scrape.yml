@@ -2,51 +2,44 @@ name: VolleyBoard Scraper
 
 on:
   schedule:
-    # Weekend: ogni 30 minuti tra le 08:00 e le 23:30 UTC (sabato e domenica)
-    - cron: "*/30 8-23 * * 6,0"
-    # Giorni feriali: una volta al giorno alle 06:00 UTC
-    - cron: "0 6 * * 1-5"
+    # Livello 1 — Ogni 3 ore: campionati nazionali (Lega Volley + FIPAV) + comitati CSI con gare nella settimana
+    - cron: "0 */3 * * *"
+    # Livello 2 — Notturno (02:00 UTC): sincronizzazione completa di tutti i comitati CSI d'Italia + nazionali
+    - cron: "0 2 * * *"
   workflow_dispatch:
     inputs:
-      adapter:
-        description: "Adapter da eseguire"
+      mode:
+        description: "Modalità di sincronizzazione"
         type: choice
         required: true
-        default: "all"
+        default: "incremental_3h"
         options:
-          - all
-          - csi_live
-          - fipav
-          - legavolley
+          - incremental_3h
+          - nightly_full
+          - single_committee
       committee:
-        description: "Comitato CSI target (es. Modena)"
-        required: true
+        description: "Comitato CSI (usato solo se mode = single_committee)"
+        required: false
         default: "Modena"
-      fipav_scope:
-        description: "Perimetro FIPAV"
-        type: choice
-        required: true
-        default: "all"
-        options:
-          - all
-          - serie_b
-          - parma
-          - modena
       geocode:
-        description: "Esegui geocoding Nominatim per nuove palestre"
+        description: "Geocodifica nuove palestre (solo PENDING non in cache)"
         type: boolean
         default: true
       geocode_limit:
-        description: "Massimo palestre geocodificate per federazione"
+        description: "Massimo nuove palestre PENDING per run"
         required: false
-        default: "20"
+        default: "50"
 
 concurrency:
   group: volleyboard-scrape
   cancel-in-progress: false
 
 jobs:
-  scrape:
+  incremental-3h:
+    name: Aggiornamento 3h (Nazionali + CSI Settimana)
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '0 */3 * * *') ||
+      (github.event_name == 'workflow_dispatch' && (github.event.inputs.mode == 'incremental_3h' || github.event.inputs.mode == 'single_committee'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
@@ -83,29 +76,97 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: alembic upgrade head
 
-      - name: Run multi-federation scrapers (CSI, FIPAV, Lega Volley)
+      - name: Scrape national championships (Lega Volley + FIPAV)
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
-          SCRAPER_RATE_LIMIT_SECONDS: ${{ vars.SCRAPER_RATE_LIMIT_SECONDS || '2.5' }}
-          NOMINATIM_EMAIL: ${{ vars.NOMINATIM_EMAIL || '' }}
+          SCRAPER_RATE_LIMIT_SECONDS: ${{ vars.SCRAPER_RATE_LIMIT_SECONDS || '1.8' }}
         run: |
-          ADAPTER="${{ github.event.inputs.adapter || 'all' }}"
-          COMMITTEE="${{ github.event.inputs.committee || 'Modena' }}"
-          FIPAV_SCOPE="${{ github.event.inputs.fipav_scope || 'all' }}"
-          volleyboard-scraper scrape \
-            --adapter "$ADAPTER" \
-            --committee "$COMMITTEE" \
-            --fipav-scope "$FIPAV_SCOPE"
+          volleyboard-scraper scrape --adapter legavolley
+          volleyboard-scraper scrape --adapter fipav --fipav-scope all
 
-      - name: Geocode new venues (Nominatim)
+      - name: Scrape active CSI committees (current week or single target)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+        run: |
+          if [ "${{ github.event.inputs.mode }}" = "single_committee" ]; then
+            COMMITTEE="${{ github.event.inputs.committee || 'Modena' }}"
+            volleyboard-scraper scrape --adapter csi_live --csi-scope single --committee "$COMMITTEE"
+          else
+            volleyboard-scraper scrape --adapter csi_live --csi-scope active_week --concurrency 3 --csi-delay 1.8
+          fi
+
+      - name: Geocode new PENDING venues (Nominatim cache-only)
         if: ${{ github.event.inputs.geocode != 'false' }}
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
           NOMINATIM_EMAIL: ${{ vars.NOMINATIM_EMAIL || '' }}
         run: |
-          LIMIT="${{ github.event.inputs.geocode_limit || '20' }}"
-          volleyboard-scraper geocode --org LEGAVOLLEY --limit "$LIMIT"
-          volleyboard-scraper geocode --org CSI --limit "$LIMIT"
-          volleyboard-scraper geocode --org FIPAV --limit "$LIMIT"
+          LIMIT="${{ github.event.inputs.geocode_limit || '40' }}"
+          volleyboard-scraper geocode --limit "$LIMIT"
+
+  nightly-full-sync:
+    name: Sync Notturna Completa (Tutti i Comitati CSI d'Italia)
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '0 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'nightly_full')
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    defaults:
+      run:
+        working-directory: scraper
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify DATABASE_URL secret
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::Secret DATABASE_URL non configurato nelle impostazioni del repository."
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "scraper/pyproject.toml"
+
+      - name: Install scraper package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Run database migrations (Alembic)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: alembic upgrade head
+
+      - name: Full national scrape (CSI all Italy + Lega Volley + FIPAV)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+          SCRAPER_RATE_LIMIT_SECONDS: ${{ vars.SCRAPER_RATE_LIMIT_SECONDS || '1.8' }}
+        run: |
+          volleyboard-scraper scrape \
+            --adapter all \
+            --csi-scope all \
+            --fipav-scope all \
+            --concurrency 3 \
+            --csi-delay 1.8
+
+      - name: Geocode new PENDING venues (Nominatim cache-only)
+        if: ${{ github.event.inputs.geocode != 'false' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SCRAPER_USER_AGENT: ${{ vars.SCRAPER_USER_AGENT || 'VolleyBoardBot/0.1 (+https://volleyboard.it; contact: info@volleyboard.it)' }}
+          NOMINATIM_EMAIL: ${{ vars.NOMINATIM_EMAIL || '' }}
+        run: |
+          LIMIT="${{ github.event.inputs.geocode_limit || '100' }}"
+          volleyboard-scraper geocode --limit "$LIMIT"
